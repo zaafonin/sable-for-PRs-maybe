@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <memory>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -41,15 +41,24 @@ struct ShapeUserData {
     int voxelState = 0;
 };
 
+struct DirtyChunk {
+    bool global = false;
+    int bodyId = -1;
+    int sectionX = 0;
+    int sectionY = 0;
+    int sectionZ = 0;
+};
+
 struct ChunkShapes {
     b3BodyId body = b3_nullBodyId;
     bool ownsBody = false;
+    bool dirty = false;
     int sectionX = 0;
     int sectionY = 0;
     int sectionZ = 0;
     std::array<jint, 4096> states{};
     std::vector<b3ShapeId> shapes;
-    std::vector<std::unique_ptr<ShapeUserData>> shapeData;
+    std::deque<ShapeUserData> shapeData;
 };
 
 struct LocalOrigin {
@@ -73,6 +82,7 @@ struct Box3DScene {
     int subStepCount = 4;
     std::unordered_map<int, BodyInfo> bodies;
     std::unordered_map<int64_t, ChunkShapes> globalChunks;
+    std::vector<DirtyChunk> dirtyChunks;
     std::vector<double> collisions;
 };
 
@@ -140,6 +150,22 @@ b3BodyId bodyForId(Box3DScene* scene, int id) {
     return info == nullptr ? b3_nullBodyId : info->body;
 }
 
+void markChunkDirty(Box3DScene* scene, ChunkShapes& chunk, bool global, int bodyId, int sectionX, int sectionY, int sectionZ) {
+    if (chunk.dirty) {
+        return;
+    }
+
+    chunk.dirty = true;
+    scene->dirtyChunks.push_back(DirtyChunk{global, bodyId, sectionX, sectionY, sectionZ});
+}
+
+void markBodyChunksDirty(Box3DScene* scene, BodyInfo& info, int bodyId) {
+    for (auto& entry : info.chunks) {
+        ChunkShapes& chunk = entry.second;
+        markChunkDirty(scene, chunk, false, bodyId, chunk.sectionX, chunk.sectionY, chunk.sectionZ);
+    }
+}
+
 int chunkIndex(int x, int y, int z) {
     return x + (z << 4) + (y << 8);
 }
@@ -163,6 +189,7 @@ void destroyChunkShapes(ChunkShapes& chunk) {
 
 void destroyChunk(ChunkShapes& chunk) {
     destroyChunkShapes(chunk);
+    chunk.dirty = false;
 
     if (chunk.ownsBody && B3_IS_NON_NULL(chunk.body) && b3Body_IsValid(chunk.body)) {
         b3DestroyBody(chunk.body);
@@ -213,6 +240,27 @@ bool isMergeableFullBlock(int packedState) {
     return !collider.isFluid && collider.boxes.size() == 1 && isFullUnitBox(collider.boxes.front());
 }
 
+bool isMergeableFullBlock(int packedState, std::unordered_map<int, bool>& cache) {
+    auto it = cache.find(packedState);
+    if (it != cache.end()) {
+        return it->second;
+    }
+
+    const bool mergeable = isMergeableFullBlock(packedState);
+    cache.emplace(packedState, mergeable);
+    return mergeable;
+}
+
+bool hasAnyShapeCandidate(const ChunkShapes& chunk) {
+    for (jint packedState : chunk.states) {
+        if ((packedState >> 16) > 0 && !isInteriorVoxel(packedState)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void createBoxShapeForRegion(
     ChunkShapes& chunk,
     b3BodyId body,
@@ -258,21 +306,23 @@ void createBoxShapeForRegion(
     shapeDef.baseMaterial.restitution = collider.restitution;
     shapeDef.enableHitEvents = true;
     shapeDef.enableContactEvents = true;
+    shapeDef.invokeContactCreation = ownerId >= 0;
     shapeDef.updateBodyMass = false;
 
-    auto data = std::make_unique<ShapeUserData>();
-    data->ownerId = ownerId;
-    data->blockX = minX;
-    data->blockY = minY;
-    data->blockZ = minZ;
-    data->voxelState = packedState & 0xFFFF;
-    shapeDef.userData = data.get();
+    ShapeUserData& data = chunk.shapeData.emplace_back();
+    data.ownerId = ownerId;
+    data.blockX = minX;
+    data.blockY = minY;
+    data.blockZ = minZ;
+    data.voxelState = packedState & 0xFFFF;
+    shapeDef.userData = &data;
 
     b3Transform localTransform = transform(vec3(cx, cy, cz), quat(0.0f, 0.0f, 0.0f, 1.0f));
     b3ShapeId shape = b3CreateTransformedHullShape(body, &shapeDef, &hull.base, localTransform, vec3(1.0f, 1.0f, 1.0f));
     if (B3_IS_NON_NULL(shape)) {
         chunk.shapes.push_back(shape);
-        chunk.shapeData.push_back(std::move(data));
+    } else {
+        chunk.shapeData.pop_back();
     }
 }
 
@@ -319,29 +369,36 @@ void createBoxShapeForBlock(Box3DScene* scene, ChunkShapes& chunk, b3BodyId body
         shapeDef.baseMaterial.restitution = collider.restitution;
         shapeDef.enableHitEvents = true;
         shapeDef.enableContactEvents = true;
+        shapeDef.invokeContactCreation = ownerId >= 0;
         shapeDef.updateBodyMass = false;
 
-        auto data = std::make_unique<ShapeUserData>();
-        data->ownerId = ownerId;
-        data->blockX = blockX;
-        data->blockY = blockY;
-        data->blockZ = blockZ;
-        data->voxelState = voxelState;
-        shapeDef.userData = data.get();
+        ShapeUserData& data = chunk.shapeData.emplace_back();
+        data.ownerId = ownerId;
+        data.blockX = blockX;
+        data.blockY = blockY;
+        data.blockZ = blockZ;
+        data.voxelState = voxelState;
+        shapeDef.userData = &data;
 
         b3Transform localTransform = transform(vec3(cx, cy, cz), quat(0.0f, 0.0f, 0.0f, 1.0f));
         b3ShapeId shape = b3CreateTransformedHullShape(body, &shapeDef, &hull.base, localTransform, vec3(1.0f, 1.0f, 1.0f));
         if (B3_IS_NON_NULL(shape)) {
             chunk.shapes.push_back(shape);
-            chunk.shapeData.push_back(std::move(data));
+        } else {
+            chunk.shapeData.pop_back();
         }
     }
 }
 
 void rebuildChunkShapes(Box3DScene* scene, ChunkShapes& chunk, int ownerId, int sectionX, int sectionY, int sectionZ, LocalOrigin localOrigin) {
     destroyChunkShapes(chunk);
+    chunk.dirty = false;
 
     if (B3_IS_NULL(chunk.body) || !b3Body_IsValid(chunk.body)) {
+        return;
+    }
+
+    if (!hasAnyShapeCandidate(chunk)) {
         return;
     }
 
@@ -349,13 +406,15 @@ void rebuildChunkShapes(Box3DScene* scene, ChunkShapes& chunk, int ownerId, int 
     const int baseY = sectionY << 4;
     const int baseZ = sectionZ << 4;
 
+    std::unordered_map<int, bool> mergeableStateCache;
+    mergeableStateCache.reserve(16);
     std::array<bool, 4096> mergeable{};
     std::array<bool, 4096> consumed{};
     for (int bx = 0; bx < 16; ++bx) {
         for (int bz = 0; bz < 16; ++bz) {
             for (int by = 0; by < 16; ++by) {
                 const int index = chunkIndex(bx, by, bz);
-                mergeable[index] = isMergeableFullBlock(chunk.states[index]);
+                mergeable[index] = isMergeableFullBlock(chunk.states[index], mergeableStateCache);
             }
         }
     }
@@ -463,7 +522,65 @@ void rebuildBodyChunks(Box3DScene* scene, BodyInfo& info, int ownerId) {
     }
 }
 
+void flushDirtyChunks(Box3DScene* scene) {
+    if (scene->dirtyChunks.empty()) {
+        return;
+    }
+
+    std::vector<DirtyChunk> dirtyChunks;
+    dirtyChunks.swap(scene->dirtyChunks);
+
+    for (const DirtyChunk& dirty : dirtyChunks) {
+        const int64_t key = packSectionPos(dirty.sectionX, dirty.sectionY, dirty.sectionZ);
+        if (dirty.global) {
+            auto chunkIt = scene->globalChunks.find(key);
+            if (chunkIt == scene->globalChunks.end() || !chunkIt->second.dirty) {
+                continue;
+            }
+
+            rebuildChunkShapes(
+                scene,
+                chunkIt->second,
+                -1,
+                dirty.sectionX,
+                dirty.sectionY,
+                dirty.sectionZ,
+                origin(
+                    static_cast<double>(dirty.sectionX << 4),
+                    static_cast<double>(dirty.sectionY << 4),
+                    static_cast<double>(dirty.sectionZ << 4)));
+            continue;
+        }
+
+        auto bodyIt = scene->bodies.find(dirty.bodyId);
+        if (bodyIt == scene->bodies.end()) {
+            continue;
+        }
+
+        auto chunkIt = bodyIt->second.chunks.find(key);
+        if (chunkIt == bodyIt->second.chunks.end() || !chunkIt->second.dirty) {
+            continue;
+        }
+
+        rebuildChunkShapes(
+            scene,
+            chunkIt->second,
+            dirty.bodyId,
+            dirty.sectionX,
+            dirty.sectionY,
+            dirty.sectionZ,
+            bodyIt->second.centerOfMass);
+    }
+}
+
 void addChunkToBody(Box3DScene* scene, BodyInfo& info, int ownerId, int sectionX, int sectionY, int sectionZ, jintArray chunkArray, JNIEnv* env) {
+    const int64_t key = packSectionPos(sectionX, sectionY, sectionZ);
+    auto existing = info.chunks.find(key);
+    if (existing != info.chunks.end()) {
+        destroyChunk(existing->second);
+        info.chunks.erase(existing);
+    }
+
     ChunkShapes chunk;
     chunk.body = info.body;
     chunk.ownsBody = false;
@@ -473,7 +590,7 @@ void addChunkToBody(Box3DScene* scene, BodyInfo& info, int ownerId, int sectionX
     env->GetIntArrayRegion(chunkArray, 0, static_cast<jsize>(chunk.states.size()), chunk.states.data());
 
     rebuildChunkShapes(scene, chunk, ownerId, sectionX, sectionY, sectionZ, info.centerOfMass);
-    info.chunks[packSectionPos(sectionX, sectionY, sectionZ)] = std::move(chunk);
+    info.chunks[key] = std::move(chunk);
 }
 
 void addGlobalChunk(Box3DScene* scene, int sectionX, int sectionY, int sectionZ, jintArray chunkArray, JNIEnv* env) {
@@ -677,6 +794,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         return;
     }
 
+    flushDirtyChunks(scene);
     b3World_Step(scene->world, static_cast<float>(timeStep), scene->subStepCount);
     collectCollisions(scene);
 }
@@ -699,6 +817,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         destroyBodyInfo(entry.second);
     }
     scene->bodies.clear();
+    scene->dirtyChunks.clear();
 
     if (B3_IS_NON_NULL(scene->world)) {
         b3DestroyWorld(scene->world);
@@ -777,14 +896,18 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     shapeDef.enableHitEvents = true;
     shapeDef.enableContactEvents = true;
 
-    auto data = std::make_unique<ShapeUserData>();
-    data->ownerId = id;
-    shapeDef.userData = data.get();
-
     ChunkShapes chunk;
     chunk.body = info->body;
-    chunk.shapes.push_back(b3CreateHullShape(info->body, &shapeDef, &hull.base));
-    chunk.shapeData.push_back(std::move(data));
+    ShapeUserData& data = chunk.shapeData.emplace_back();
+    data.ownerId = id;
+    shapeDef.userData = &data;
+
+    b3ShapeId shape = b3CreateHullShape(info->body, &shapeDef, &hull.base);
+    if (B3_IS_NON_NULL(shape)) {
+        chunk.shapes.push_back(shape);
+    } else {
+        chunk.shapeData.pop_back();
+    }
     info->chunks[-1] = std::move(chunk);
 
     setBodyMassData(info->body, static_cast<float>(mass), vec3(0.0f, 0.0f, 0.0f), boxInertia(mass, halfExtentsX, halfExtentsY, halfExtentsZ));
@@ -835,7 +958,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     const bool centerChanged = !sameOrigin(info->centerOfMass, newCenterOfMass);
     info->centerOfMass = newCenterOfMass;
     if (centerChanged) {
-        rebuildBodyChunks(scene, *info, id);
+        markBodyChunksDirty(scene, *info, id);
     }
 }
 
@@ -974,18 +1097,10 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
 
     auto globalIt = scene->globalChunks.find(key);
     if (globalIt != scene->globalChunks.end()) {
-        globalIt->second.states[index] = newState;
-        rebuildChunkShapes(
-            scene,
-            globalIt->second,
-            -1,
-            sectionX,
-            sectionY,
-            sectionZ,
-            origin(
-                static_cast<double>(sectionX << 4),
-                static_cast<double>(sectionY << 4),
-                static_cast<double>(sectionZ << 4)));
+        if (globalIt->second.states[index] != newState) {
+            globalIt->second.states[index] = newState;
+            markChunkDirty(scene, globalIt->second, true, -1, sectionX, sectionY, sectionZ);
+        }
     }
 
     for (auto& entry : scene->bodies) {
@@ -994,8 +1109,10 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
             continue;
         }
 
-        chunkIt->second.states[index] = newState;
-        rebuildChunkShapes(scene, chunkIt->second, entry.first, sectionX, sectionY, sectionZ, entry.second.centerOfMass);
+        if (chunkIt->second.states[index] != newState) {
+            chunkIt->second.states[index] = newState;
+            markChunkDirty(scene, chunkIt->second, false, entry.first, sectionX, sectionY, sectionZ);
+        }
         break;
     }
 }
@@ -1089,7 +1206,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     setBodyMassData(info->body, static_cast<float>(mass), vec3(0.0f, 0.0f, 0.0f), inertia);
 
     if (centerChanged) {
-        rebuildBodyChunks(scene, *info, id);
+        markBodyChunksDirty(scene, *info, id);
     }
 }
 
@@ -1297,7 +1414,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     b3Body_SetAwake(info->body, true);
 
     if (centerChanged) {
-        rebuildBodyChunks(scene, *info, id);
+        markBodyChunksDirty(scene, *info, id);
     }
 }
 

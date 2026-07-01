@@ -186,11 +186,27 @@ Most likely causes:
 
 Primary cause:
 
-- The current Box3D terrain path creates thousands of shapes per chunk section and rebuilds a full section on any changed block.
+- The Box3D terrain path creates real shapes, unlike Rapier's virtual `LevelCollider`.
+- Before dirty-section batching, Box3D rebuilt a full 16x16x16 section on every `changeBlock()` call. Sable sends the changed block plus six neighbors, so one placed block could trigger seven section rebuilds.
+- `onStatsChanged()` also runs for ordinary block edits. Before dirty-section batching, center-of-mass changes could rebuild every chunk attached to the body while a structure was still being filled.
 
 Rapier does not do this. It stores chunk state and octrees, then generates contact manifolds only around actual broadphase/narrowphase candidates.
 
 Box3D compounds or meshes can help for global static terrain, but compounds are static-only and immutable. Dynamic sublevels need a separate strategy.
+
+### Slow uploads
+
+The Java block bake is effectively the same for Rapier and Box3D: both scan the section, compute `VoxelNeighborhoodState`, look up baked block collider data, and pass one packed `int[4096]` over JNI.
+
+The native side is different. Rapier stores the packed states in `main_level_chunks` and updates octree metadata. Box3D must create real Box3D shapes immediately. Cheap upload optimizations now applied:
+
+- all-empty/all-interior sections return before the merge and per-block shape passes
+- mergeability checks are memoized per packed block state inside a section
+- Box3D shape user data is stored in a chunk-local deque instead of one heap allocation per shape
+- static terrain shapes set `invokeContactCreation = false`, avoiding Box3D's immediate expensive static contact scan during bulk static shape creation
+- block edits update only the packed section state and mark the affected section dirty
+- center-of-mass changes mark attached body chunks dirty instead of rebuilding the body immediately
+- dirty sections are rebuilt once immediately before `b3World_Step()`, using the latest voxel states and latest center of mass
 
 ## Recommended next steps
 
@@ -198,17 +214,18 @@ Box3D compounds or meshes can help for global static terrain, but compounds are 
 2. Use `-Dsable.physics.box3d.debugStats=true` while testing collisions. It logs tracked bodies, body/global chunks, body/global shapes, Box3D contacts, and native body/shape counts every 100 game ticks.
 3. Retest clipping after the local-frame fix. Shape counts may be unchanged, but contacts should be less imprecise because hull vertices are now section-local/COM-local.
 4. Compare debug stats before/after greedy merging. For full-block structures, `bodyShapes` and `globalShapes` should drop sharply.
-5. Replace per-block terrain shapes with a baked static representation:
+5. Profile the next slow case separately as command-time Java work vs first-step native flush. A 65x65 platform should no longer spend command time in native shape rebuilding; the remaining cost should be proportional to touched sections.
+6. Replace per-block terrain shapes with a baked static representation:
    - greedy-merged boxes for exposed surfaces, or
    - static mesh sections with `identifyEdges = true`, or
    - static immutable compounds per streamed terrain tile.
-6. For dynamic sublevels, continue improving convex decomposition:
+7. For dynamic sublevels, continue improving convex decomposition:
    - greedy mesh exposed surfaces per dirty chunk,
    - group by material/callback needs,
    - rebuild only dirty chunk sections.
-7. Add Box3D contact filtering/pre-solve callbacks for Sable-specific seam filtering and special block behavior.
-8. Implement fake velocity/material callback equivalents before judging kinematic contraption behavior.
-9. Implement constraints/ropes only after terrain and sublevel contact quality are stable.
+8. Add Box3D contact filtering/pre-solve callbacks for Sable-specific seam filtering and special block behavior.
+9. Implement fake velocity/material callback equivalents before judging kinematic contraption behavior.
+10. Implement constraints/ropes only after terrain and sublevel contact quality are stable.
 
 ## Bottom line
 
