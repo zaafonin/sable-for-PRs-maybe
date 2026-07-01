@@ -1,0 +1,1358 @@
+#include <box3d/box3d.h>
+
+#include <jni.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace {
+
+struct VoxelBox {
+    float minX;
+    float minY;
+    float minZ;
+    float maxX;
+    float maxY;
+    float maxZ;
+};
+
+struct VoxelCollider {
+    std::vector<VoxelBox> boxes;
+    float friction = 0.5f;
+    float volume = 1.0f;
+    float restitution = 0.0f;
+    bool isFluid = false;
+    jobject contactEvents = nullptr;
+};
+
+struct ShapeUserData {
+    int ownerId = -1;
+    int blockX = 0;
+    int blockY = 0;
+    int blockZ = 0;
+    int voxelState = 0;
+};
+
+struct ChunkShapes {
+    b3BodyId body = b3_nullBodyId;
+    bool ownsBody = false;
+    int sectionX = 0;
+    int sectionY = 0;
+    int sectionZ = 0;
+    std::array<jint, 4096> states{};
+    std::vector<b3ShapeId> shapes;
+    std::vector<std::unique_ptr<ShapeUserData>> shapeData;
+};
+
+struct LocalOrigin {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+};
+
+struct BodyInfo {
+    b3BodyId body = b3_nullBodyId;
+    LocalOrigin centerOfMass;
+    std::unordered_map<int64_t, ChunkShapes> chunks;
+};
+
+struct Box3DScene {
+    b3WorldId world = b3_nullWorldId;
+    float universalDrag = 0.0f;
+    float contactHertz = 30.0f;
+    float contactDampingRatio = 5.0f;
+    float contactSpeed = 3.0f;
+    int subStepCount = 4;
+    std::unordered_map<int, BodyInfo> bodies;
+    std::unordered_map<int64_t, ChunkShapes> globalChunks;
+    std::vector<double> collisions;
+};
+
+std::mutex gColliderMutex;
+std::vector<VoxelCollider> gVoxelColliders;
+JavaVM* gJvm = nullptr;
+
+int64_t packSectionPos(int x, int y, int z) {
+    int64_t value = 0;
+    value |= (static_cast<int64_t>(x) & 4194303LL) << 42;
+    value |= static_cast<int64_t>(y) & 1048575LL;
+    value |= (static_cast<int64_t>(z) & 4194303LL) << 20;
+    return value;
+}
+
+Box3DScene* sceneFromHandle(jlong handle) {
+    return reinterpret_cast<Box3DScene*>(handle);
+}
+
+b3Vec3 vec3(float x, float y, float z) {
+    return b3Vec3{x, y, z};
+}
+
+LocalOrigin origin(double x, double y, double z) {
+    return LocalOrigin{x, y, z};
+}
+
+b3Quat quat(float x, float y, float z, float w) {
+    return b3Quat{b3Vec3{x, y, z}, w};
+}
+
+b3Transform transform(b3Vec3 p, b3Quat q) {
+    return b3Transform{p, q};
+}
+
+void throwRuntime(JNIEnv* env, const char* message) {
+    env->ThrowNew(env->FindClass("java/lang/RuntimeException"), message);
+}
+
+std::array<double, 7> readPoseArray(JNIEnv* env, jdoubleArray pose) {
+    std::array<double, 7> values{};
+    env->GetDoubleArrayRegion(pose, 0, static_cast<jsize>(values.size()), values.data());
+    return values;
+}
+
+std::array<double, 3> readVector3Array(JNIEnv* env, jdoubleArray value) {
+    std::array<double, 3> values{};
+    env->GetDoubleArrayRegion(value, 0, static_cast<jsize>(values.size()), values.data());
+    return values;
+}
+
+std::array<double, 9> readMatrix3Array(JNIEnv* env, jdoubleArray value) {
+    std::array<double, 9> values{};
+    env->GetDoubleArrayRegion(value, 0, static_cast<jsize>(values.size()), values.data());
+    return values;
+}
+
+BodyInfo* findBody(Box3DScene* scene, int id) {
+    auto it = scene->bodies.find(id);
+    return it == scene->bodies.end() ? nullptr : &it->second;
+}
+
+b3BodyId bodyForId(Box3DScene* scene, int id) {
+    BodyInfo* info = findBody(scene, id);
+    return info == nullptr ? b3_nullBodyId : info->body;
+}
+
+int chunkIndex(int x, int y, int z) {
+    return x + (z << 4) + (y << 8);
+}
+
+void setAwakeIfRequested(b3BodyId body, bool wake) {
+    if (wake && B3_IS_NON_NULL(body)) {
+        b3Body_SetAwake(body, true);
+    }
+}
+
+void destroyChunkShapes(ChunkShapes& chunk) {
+    for (b3ShapeId shape : chunk.shapes) {
+        if (B3_IS_NON_NULL(shape) && b3Shape_IsValid(shape)) {
+            b3DestroyShape(shape, false);
+        }
+    }
+
+    chunk.shapes.clear();
+    chunk.shapeData.clear();
+}
+
+void destroyChunk(ChunkShapes& chunk) {
+    destroyChunkShapes(chunk);
+
+    if (chunk.ownsBody && B3_IS_NON_NULL(chunk.body) && b3Body_IsValid(chunk.body)) {
+        b3DestroyBody(chunk.body);
+    }
+
+    chunk.body = b3_nullBodyId;
+    chunk.ownsBody = false;
+}
+
+void destroyBodyInfo(BodyInfo& info) {
+    for (auto& entry : info.chunks) {
+        destroyChunk(entry.second);
+    }
+    info.chunks.clear();
+
+    if (B3_IS_NON_NULL(info.body) && b3Body_IsValid(info.body)) {
+        b3DestroyBody(info.body);
+    }
+}
+
+bool isInteriorVoxel(int packedState) {
+    return (packedState & 0xFFFF) == 4;
+}
+
+bool isFullUnitBox(const VoxelBox& box) {
+    constexpr float epsilon = 1.0e-5f;
+    return std::abs(box.minX) <= epsilon
+        && std::abs(box.minY) <= epsilon
+        && std::abs(box.minZ) <= epsilon
+        && std::abs(box.maxX - 1.0f) <= epsilon
+        && std::abs(box.maxY - 1.0f) <= epsilon
+        && std::abs(box.maxZ - 1.0f) <= epsilon;
+}
+
+bool isMergeableFullBlock(int packedState) {
+    int colliderValue = packedState >> 16;
+    if (colliderValue <= 0 || isInteriorVoxel(packedState)) {
+        return false;
+    }
+
+    const int colliderIndex = colliderValue - 1;
+    std::lock_guard<std::mutex> lock(gColliderMutex);
+    if (colliderIndex < 0 || colliderIndex >= static_cast<int>(gVoxelColliders.size())) {
+        return false;
+    }
+
+    const VoxelCollider& collider = gVoxelColliders[colliderIndex];
+    return !collider.isFluid && collider.boxes.size() == 1 && isFullUnitBox(collider.boxes.front());
+}
+
+void createBoxShapeForRegion(
+    ChunkShapes& chunk,
+    b3BodyId body,
+    int ownerId,
+    int minX,
+    int minY,
+    int minZ,
+    int maxX,
+    int maxY,
+    int maxZ,
+    int packedState,
+    LocalOrigin localOrigin) {
+    int colliderValue = packedState >> 16;
+    if (colliderValue <= 0 || isInteriorVoxel(packedState)) {
+        return;
+    }
+
+    const int colliderIndex = colliderValue - 1;
+    std::lock_guard<std::mutex> lock(gColliderMutex);
+    if (colliderIndex < 0 || colliderIndex >= static_cast<int>(gVoxelColliders.size())) {
+        return;
+    }
+
+    const VoxelCollider& collider = gVoxelColliders[colliderIndex];
+    if (collider.isFluid) {
+        return;
+    }
+
+    const float hx = static_cast<float>(maxX - minX) * 0.5f;
+    const float hy = static_cast<float>(maxY - minY) * 0.5f;
+    const float hz = static_cast<float>(maxZ - minZ) * 0.5f;
+    if (hx <= 0.0f || hy <= 0.0f || hz <= 0.0f) {
+        return;
+    }
+
+    const float cx = static_cast<float>((static_cast<double>(minX) + static_cast<double>(maxX)) * 0.5 - localOrigin.x);
+    const float cy = static_cast<float>((static_cast<double>(minY) + static_cast<double>(maxY)) * 0.5 - localOrigin.y);
+    const float cz = static_cast<float>((static_cast<double>(minZ) + static_cast<double>(maxZ)) * 0.5 - localOrigin.z);
+
+    b3BoxHull hull = b3MakeBoxHull(hx, hy, hz);
+    b3ShapeDef shapeDef = b3DefaultShapeDef();
+    shapeDef.baseMaterial.friction = collider.friction;
+    shapeDef.baseMaterial.restitution = collider.restitution;
+    shapeDef.enableHitEvents = true;
+    shapeDef.enableContactEvents = true;
+    shapeDef.updateBodyMass = false;
+
+    auto data = std::make_unique<ShapeUserData>();
+    data->ownerId = ownerId;
+    data->blockX = minX;
+    data->blockY = minY;
+    data->blockZ = minZ;
+    data->voxelState = packedState & 0xFFFF;
+    shapeDef.userData = data.get();
+
+    b3Transform localTransform = transform(vec3(cx, cy, cz), quat(0.0f, 0.0f, 0.0f, 1.0f));
+    b3ShapeId shape = b3CreateTransformedHullShape(body, &shapeDef, &hull.base, localTransform, vec3(1.0f, 1.0f, 1.0f));
+    if (B3_IS_NON_NULL(shape)) {
+        chunk.shapes.push_back(shape);
+        chunk.shapeData.push_back(std::move(data));
+    }
+}
+
+void createBoxShapeForBlock(Box3DScene* scene, ChunkShapes& chunk, b3BodyId body, int ownerId, int blockX, int blockY, int blockZ, int packedState, LocalOrigin localOrigin) {
+    int colliderValue = packedState >> 16;
+    if (colliderValue <= 0) {
+        return;
+    }
+
+    const int voxelState = packedState & 0xFFFF;
+    // Match Rapier's LevelCollider path: fully interior blocks should not produce ordinary
+    // body-vs-body contacts. Keeping them as Box3D shapes is both expensive and noisy.
+    if (isInteriorVoxel(packedState)) {
+        return;
+    }
+
+    const int colliderIndex = colliderValue - 1;
+    std::lock_guard<std::mutex> lock(gColliderMutex);
+    if (colliderIndex < 0 || colliderIndex >= static_cast<int>(gVoxelColliders.size())) {
+        return;
+    }
+
+    const VoxelCollider& collider = gVoxelColliders[colliderIndex];
+    if (collider.isFluid || collider.boxes.empty()) {
+        return;
+    }
+
+    for (const VoxelBox& box : collider.boxes) {
+        const float hx = (box.maxX - box.minX) * 0.5f;
+        const float hy = (box.maxY - box.minY) * 0.5f;
+        const float hz = (box.maxZ - box.minZ) * 0.5f;
+
+        if (hx <= 0.0f || hy <= 0.0f || hz <= 0.0f) {
+            continue;
+        }
+
+        const float cx = static_cast<float>(static_cast<double>(blockX) + (static_cast<double>(box.minX) + static_cast<double>(box.maxX)) * 0.5 - localOrigin.x);
+        const float cy = static_cast<float>(static_cast<double>(blockY) + (static_cast<double>(box.minY) + static_cast<double>(box.maxY)) * 0.5 - localOrigin.y);
+        const float cz = static_cast<float>(static_cast<double>(blockZ) + (static_cast<double>(box.minZ) + static_cast<double>(box.maxZ)) * 0.5 - localOrigin.z);
+
+        b3BoxHull hull = b3MakeBoxHull(hx, hy, hz);
+        b3ShapeDef shapeDef = b3DefaultShapeDef();
+        shapeDef.baseMaterial.friction = collider.friction;
+        shapeDef.baseMaterial.restitution = collider.restitution;
+        shapeDef.enableHitEvents = true;
+        shapeDef.enableContactEvents = true;
+        shapeDef.updateBodyMass = false;
+
+        auto data = std::make_unique<ShapeUserData>();
+        data->ownerId = ownerId;
+        data->blockX = blockX;
+        data->blockY = blockY;
+        data->blockZ = blockZ;
+        data->voxelState = voxelState;
+        shapeDef.userData = data.get();
+
+        b3Transform localTransform = transform(vec3(cx, cy, cz), quat(0.0f, 0.0f, 0.0f, 1.0f));
+        b3ShapeId shape = b3CreateTransformedHullShape(body, &shapeDef, &hull.base, localTransform, vec3(1.0f, 1.0f, 1.0f));
+        if (B3_IS_NON_NULL(shape)) {
+            chunk.shapes.push_back(shape);
+            chunk.shapeData.push_back(std::move(data));
+        }
+    }
+}
+
+void rebuildChunkShapes(Box3DScene* scene, ChunkShapes& chunk, int ownerId, int sectionX, int sectionY, int sectionZ, LocalOrigin localOrigin) {
+    destroyChunkShapes(chunk);
+
+    if (B3_IS_NULL(chunk.body) || !b3Body_IsValid(chunk.body)) {
+        return;
+    }
+
+    const int baseX = sectionX << 4;
+    const int baseY = sectionY << 4;
+    const int baseZ = sectionZ << 4;
+
+    std::array<bool, 4096> mergeable{};
+    std::array<bool, 4096> consumed{};
+    for (int bx = 0; bx < 16; ++bx) {
+        for (int bz = 0; bz < 16; ++bz) {
+            for (int by = 0; by < 16; ++by) {
+                const int index = chunkIndex(bx, by, bz);
+                mergeable[index] = isMergeableFullBlock(chunk.states[index]);
+            }
+        }
+    }
+
+    auto canMerge = [&](int bx, int by, int bz, int packedState) {
+        const int index = chunkIndex(bx, by, bz);
+        return !consumed[index] && mergeable[index] && chunk.states[index] == packedState;
+    };
+
+    auto canMergeZRange = [&](int bx0, int bx1, int by, int bz, int packedState) {
+        for (int bx = bx0; bx < bx1; ++bx) {
+            if (!canMerge(bx, by, bz, packedState)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto canMergeYRange = [&](int bx0, int bx1, int by, int bz0, int bz1, int packedState) {
+        for (int bz = bz0; bz < bz1; ++bz) {
+            for (int bx = bx0; bx < bx1; ++bx) {
+                if (!canMerge(bx, by, bz, packedState)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    for (int by = 0; by < 16; ++by) {
+        for (int bz = 0; bz < 16; ++bz) {
+            for (int bx = 0; bx < 16; ++bx) {
+                const int index = chunkIndex(bx, by, bz);
+                if (consumed[index] || !mergeable[index]) {
+                    continue;
+                }
+
+                const int packedState = chunk.states[index];
+                int bx1 = bx + 1;
+                while (bx1 < 16 && canMerge(bx1, by, bz, packedState)) {
+                    ++bx1;
+                }
+
+                int bz1 = bz + 1;
+                while (bz1 < 16 && canMergeZRange(bx, bx1, by, bz1, packedState)) {
+                    ++bz1;
+                }
+
+                int by1 = by + 1;
+                while (by1 < 16 && canMergeYRange(bx, bx1, by1, bz, bz1, packedState)) {
+                    ++by1;
+                }
+
+                for (int my = by; my < by1; ++my) {
+                    for (int mz = bz; mz < bz1; ++mz) {
+                        for (int mx = bx; mx < bx1; ++mx) {
+                            consumed[chunkIndex(mx, my, mz)] = true;
+                        }
+                    }
+                }
+
+                createBoxShapeForRegion(
+                    chunk,
+                    chunk.body,
+                    ownerId,
+                    baseX + bx,
+                    baseY + by,
+                    baseZ + bz,
+                    baseX + bx1,
+                    baseY + by1,
+                    baseZ + bz1,
+                    packedState,
+                    localOrigin);
+            }
+        }
+    }
+
+    for (int bx = 0; bx < 16; ++bx) {
+        for (int bz = 0; bz < 16; ++bz) {
+            for (int by = 0; by < 16; ++by) {
+                const int index = chunkIndex(bx, by, bz);
+                if (consumed[index]) {
+                    continue;
+                }
+
+                createBoxShapeForBlock(
+                    scene,
+                    chunk,
+                    chunk.body,
+                    ownerId,
+                    baseX + bx,
+                    baseY + by,
+                    baseZ + bz,
+                    chunk.states[index],
+                    localOrigin);
+            }
+        }
+    }
+}
+
+void rebuildBodyChunks(Box3DScene* scene, BodyInfo& info, int ownerId) {
+    for (auto& entry : info.chunks) {
+        ChunkShapes& chunk = entry.second;
+        rebuildChunkShapes(scene, chunk, ownerId, chunk.sectionX, chunk.sectionY, chunk.sectionZ, info.centerOfMass);
+    }
+}
+
+void addChunkToBody(Box3DScene* scene, BodyInfo& info, int ownerId, int sectionX, int sectionY, int sectionZ, jintArray chunkArray, JNIEnv* env) {
+    ChunkShapes chunk;
+    chunk.body = info.body;
+    chunk.ownsBody = false;
+    chunk.sectionX = sectionX;
+    chunk.sectionY = sectionY;
+    chunk.sectionZ = sectionZ;
+    env->GetIntArrayRegion(chunkArray, 0, static_cast<jsize>(chunk.states.size()), chunk.states.data());
+
+    rebuildChunkShapes(scene, chunk, ownerId, sectionX, sectionY, sectionZ, info.centerOfMass);
+    info.chunks[packSectionPos(sectionX, sectionY, sectionZ)] = std::move(chunk);
+}
+
+void addGlobalChunk(Box3DScene* scene, int sectionX, int sectionY, int sectionZ, jintArray chunkArray, JNIEnv* env) {
+    const int64_t key = packSectionPos(sectionX, sectionY, sectionZ);
+
+    auto existing = scene->globalChunks.find(key);
+    if (existing != scene->globalChunks.end()) {
+        destroyChunk(existing->second);
+        scene->globalChunks.erase(existing);
+    }
+
+    b3BodyDef bodyDef = b3DefaultBodyDef();
+    bodyDef.type = b3_staticBody;
+    const LocalOrigin localOrigin = origin(
+        static_cast<double>(sectionX << 4),
+        static_cast<double>(sectionY << 4),
+        static_cast<double>(sectionZ << 4));
+    bodyDef.position = b3Pos{localOrigin.x, localOrigin.y, localOrigin.z};
+    bodyDef.rotation = quat(0.0f, 0.0f, 0.0f, 1.0f);
+
+    ChunkShapes chunk;
+    chunk.body = b3CreateBody(scene->world, &bodyDef);
+    chunk.ownsBody = true;
+    chunk.sectionX = sectionX;
+    chunk.sectionY = sectionY;
+    chunk.sectionZ = sectionZ;
+    env->GetIntArrayRegion(chunkArray, 0, static_cast<jsize>(chunk.states.size()), chunk.states.data());
+
+    rebuildChunkShapes(scene, chunk, -1, sectionX, sectionY, sectionZ, localOrigin);
+    scene->globalChunks[key] = std::move(chunk);
+}
+
+void setBodyMassData(b3BodyId body, float mass, b3Vec3 center, b3Matrix3 inertia) {
+    if (B3_IS_NULL(body) || !b3Body_IsValid(body)) {
+        return;
+    }
+
+    if (mass <= 0.0f || !std::isfinite(mass)) {
+        return;
+    }
+
+    b3MassData massData;
+    massData.mass = mass;
+    massData.center = center;
+    massData.inertia = inertia;
+    b3Body_SetMassData(body, massData);
+}
+
+bool sameVec3(b3Vec3 a, b3Vec3 b) {
+    constexpr float epsilon = 1.0e-5f;
+    return std::abs(a.x - b.x) <= epsilon && std::abs(a.y - b.y) <= epsilon && std::abs(a.z - b.z) <= epsilon;
+}
+
+bool sameOrigin(LocalOrigin a, LocalOrigin b) {
+    constexpr double epsilon = 1.0e-9;
+    return std::abs(a.x - b.x) <= epsilon && std::abs(a.y - b.y) <= epsilon && std::abs(a.z - b.z) <= epsilon;
+}
+
+b3Matrix3 boxInertia(double mass, double hx, double hy, double hz) {
+    const float x = static_cast<float>(2.0 * hx);
+    const float y = static_cast<float>(2.0 * hy);
+    const float z = static_cast<float>(2.0 * hz);
+    const float m = static_cast<float>(mass);
+
+    b3Matrix3 inertia{};
+    inertia.cx = vec3((m / 12.0f) * (y * y + z * z), 0.0f, 0.0f);
+    inertia.cy = vec3(0.0f, (m / 12.0f) * (x * x + z * z), 0.0f);
+    inertia.cz = vec3(0.0f, 0.0f, (m / 12.0f) * (x * x + y * y));
+    return inertia;
+}
+
+void createBody(Box3DScene* scene, int id, b3BodyType type, const std::array<double, 7>& pose) {
+    BodyInfo info;
+
+    b3BodyDef bodyDef = b3DefaultBodyDef();
+    bodyDef.type = type;
+    bodyDef.position = b3Pos{pose[0], pose[1], pose[2]};
+    bodyDef.rotation = quat(static_cast<float>(pose[3]), static_cast<float>(pose[4]), static_cast<float>(pose[5]), static_cast<float>(pose[6]));
+    bodyDef.linearDamping = scene->universalDrag;
+    bodyDef.angularDamping = scene->universalDrag;
+    bodyDef.userData = reinterpret_cast<void*>(static_cast<intptr_t>(id));
+    bodyDef.enableSleep = true;
+    bodyDef.isAwake = true;
+    bodyDef.isBullet = type == b3_dynamicBody;
+    bodyDef.enableContactRecycling = true;
+
+    info.body = b3CreateBody(scene->world, &bodyDef);
+    scene->bodies[id] = std::move(info);
+}
+
+ShapeUserData* shapeUserData(b3ShapeId shape) {
+    if (B3_IS_NULL(shape) || !b3Shape_IsValid(shape)) {
+        return nullptr;
+    }
+
+    return static_cast<ShapeUserData*>(b3Shape_GetUserData(shape));
+}
+
+b3Vec3 localPointForShape(b3ShapeId shape, b3Pos point) {
+    b3BodyId body = b3Shape_GetBody(shape);
+    if (B3_IS_NULL(body) || !b3Body_IsValid(body)) {
+        return vec3(static_cast<float>(point.x), static_cast<float>(point.y), static_cast<float>(point.z));
+    }
+
+    return b3Body_GetLocalPoint(body, point);
+}
+
+b3Vec3 localVectorForShape(b3ShapeId shape, b3Vec3 vector) {
+    b3BodyId body = b3Shape_GetBody(shape);
+    if (B3_IS_NULL(body) || !b3Body_IsValid(body)) {
+        return vector;
+    }
+
+    return b3Body_GetLocalVector(body, vector);
+}
+
+void appendCollision(Box3DScene* scene, const b3ContactHitEvent& hit) {
+    ShapeUserData* dataA = shapeUserData(hit.shapeIdA);
+    ShapeUserData* dataB = shapeUserData(hit.shapeIdB);
+
+    const int idA = dataA == nullptr ? -1 : dataA->ownerId;
+    const int idB = dataB == nullptr ? -1 : dataB->ownerId;
+
+    b3Vec3 localNormalA = localVectorForShape(hit.shapeIdA, hit.normal);
+    b3Vec3 localNormalB = localVectorForShape(hit.shapeIdB, vec3(-hit.normal.x, -hit.normal.y, -hit.normal.z));
+    b3Vec3 localPointA = localPointForShape(hit.shapeIdA, hit.point);
+    b3Vec3 localPointB = localPointForShape(hit.shapeIdB, hit.point);
+
+    scene->collisions.insert(scene->collisions.end(), {
+        static_cast<double>(idA),
+        static_cast<double>(idB),
+        static_cast<double>(hit.approachSpeed),
+        localNormalA.x,
+        localNormalA.y,
+        localNormalA.z,
+        localNormalB.x,
+        localNormalB.y,
+        localNormalB.z,
+        localPointA.x,
+        localPointA.y,
+        localPointA.z,
+        localPointB.x,
+        localPointB.y,
+        localPointB.z,
+    });
+}
+
+void collectCollisions(Box3DScene* scene) {
+    b3ContactEvents events = b3World_GetContactEvents(scene->world);
+    for (int i = 0; i < events.hitCount; ++i) {
+        appendCollision(scene, events.hitEvents[i]);
+    }
+}
+
+} // namespace
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+    gJvm = vm;
+    return JNI_VERSION_1_8;
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_initialize(
+    JNIEnv*,
+    jclass,
+    jdouble gravityX,
+    jdouble gravityY,
+    jdouble gravityZ,
+    jdouble universalDrag) {
+    auto* scene = new Box3DScene();
+
+    b3WorldDef worldDef = b3DefaultWorldDef();
+    worldDef.gravity = vec3(static_cast<float>(gravityX), static_cast<float>(gravityY), static_cast<float>(gravityZ));
+    worldDef.enableContinuous = true;
+    worldDef.enableSleep = true;
+    worldDef.workerCount = 1;
+    worldDef.hitEventThreshold = 0.1f;
+    worldDef.contactHertz = scene->contactHertz;
+    worldDef.contactDampingRatio = scene->contactDampingRatio;
+    worldDef.contactSpeed = scene->contactSpeed;
+
+    scene->universalDrag = static_cast<float>(universalDrag);
+    scene->world = b3CreateWorld(&worldDef);
+
+    return reinterpret_cast<jlong>(scene);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_tick(
+    JNIEnv*,
+    jclass,
+    jlong,
+    jdouble) {
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_step(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jdouble timeStep) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    b3World_Step(scene->world, static_cast<float>(timeStep), scene->subStepCount);
+    collectCollisions(scene);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_dispose(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    for (auto& entry : scene->globalChunks) {
+        destroyChunk(entry.second);
+    }
+    scene->globalChunks.clear();
+
+    for (auto& entry : scene->bodies) {
+        destroyBodyInfo(entry.second);
+    }
+    scene->bodies.clear();
+
+    if (B3_IS_NON_NULL(scene->world)) {
+        b3DestroyWorld(scene->world);
+    }
+
+    delete scene;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_createSubLevel(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jdoubleArray pose) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    createBody(scene, id, b3_dynamicBody, readPoseArray(env, pose));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeSubLevel(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint id) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    auto it = scene->bodies.find(id);
+    if (it == scene->bodies.end()) {
+        return;
+    }
+
+    destroyBodyInfo(it->second);
+    scene->bodies.erase(it);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_createBox(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jdouble mass,
+    jdouble halfExtentsX,
+    jdouble halfExtentsY,
+    jdouble halfExtentsZ,
+    jdoubleArray pose) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    createBody(scene, id, b3_dynamicBody, readPoseArray(env, pose));
+    BodyInfo* info = findBody(scene, id);
+    if (info == nullptr) {
+        return;
+    }
+
+    VoxelCollider collider;
+    collider.boxes.push_back(VoxelBox{
+        static_cast<float>(-halfExtentsX),
+        static_cast<float>(-halfExtentsY),
+        static_cast<float>(-halfExtentsZ),
+        static_cast<float>(halfExtentsX),
+        static_cast<float>(halfExtentsY),
+        static_cast<float>(halfExtentsZ),
+    });
+
+    b3BoxHull hull = b3MakeBoxHull(static_cast<float>(halfExtentsX), static_cast<float>(halfExtentsY), static_cast<float>(halfExtentsZ));
+    b3ShapeDef shapeDef = b3DefaultShapeDef();
+    shapeDef.density = mass > 0.0 ? static_cast<float>(mass / (8.0 * halfExtentsX * halfExtentsY * halfExtentsZ)) : 1.0f;
+    shapeDef.enableHitEvents = true;
+    shapeDef.enableContactEvents = true;
+
+    auto data = std::make_unique<ShapeUserData>();
+    data->ownerId = id;
+    shapeDef.userData = data.get();
+
+    ChunkShapes chunk;
+    chunk.body = info->body;
+    chunk.shapes.push_back(b3CreateHullShape(info->body, &shapeDef, &hull.base));
+    chunk.shapeData.push_back(std::move(data));
+    info->chunks[-1] = std::move(chunk);
+
+    setBodyMassData(info->body, static_cast<float>(mass), vec3(0.0f, 0.0f, 0.0f), boxInertia(mass, halfExtentsX, halfExtentsY, halfExtentsZ));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeBox(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint id) {
+    Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeSubLevel(nullptr, nullptr, sceneHandle, id);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_getPose(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jdoubleArray store) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, id);
+    std::array<jdouble, 7> values{};
+
+    if (B3_IS_NON_NULL(body) && b3Body_IsValid(body)) {
+        b3Pos pos = b3Body_GetPosition(body);
+        b3Quat rot = b3Body_GetRotation(body);
+        values = {pos.x, pos.y, pos.z, rot.v.x, rot.v.y, rot.v.z, rot.s};
+    }
+
+    env->SetDoubleArrayRegion(store, 0, static_cast<jsize>(values.size()), values.data());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setCenterOfMass(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jdouble x,
+    jdouble y,
+    jdouble z) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    BodyInfo* info = scene == nullptr ? nullptr : findBody(scene, id);
+    if (info == nullptr) {
+        return;
+    }
+
+    const LocalOrigin newCenterOfMass = origin(x, y, z);
+    const bool centerChanged = !sameOrigin(info->centerOfMass, newCenterOfMass);
+    info->centerOfMass = newCenterOfMass;
+    if (centerChanged) {
+        rebuildBodyChunks(scene, *info, id);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setLocalBounds(
+    JNIEnv*,
+    jclass,
+    jlong,
+    jint,
+    jint,
+    jint,
+    jint,
+    jint,
+    jint,
+    jint) {
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addChunk(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint x,
+    jint y,
+    jint z,
+    jintArray chunk,
+    jboolean global,
+    jint id) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    if (global) {
+        addGlobalChunk(scene, x, y, z, chunk, env);
+        return;
+    }
+
+    BodyInfo* info = findBody(scene, id);
+    if (info == nullptr) {
+        return;
+    }
+
+    addChunkToBody(scene, *info, id, x, y, z, chunk, env);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeChunk(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint x,
+    jint y,
+    jint z,
+    jboolean global) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    const int64_t key = packSectionPos(x, y, z);
+    if (global) {
+        auto it = scene->globalChunks.find(key);
+        if (it != scene->globalChunks.end()) {
+            destroyChunk(it->second);
+            scene->globalChunks.erase(it);
+        }
+        return;
+    }
+
+    for (auto& entry : scene->bodies) {
+        auto chunkIt = entry.second.chunks.find(key);
+        if (chunkIt != entry.second.chunks.end()) {
+            destroyChunk(chunkIt->second);
+            entry.second.chunks.erase(chunkIt);
+            return;
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_getDebugStats(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jlongArray store) {
+    std::array<jlong, 10> stats{};
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene != nullptr) {
+        jlong bodyChunkCount = 0;
+        jlong bodyShapeCount = 0;
+        for (const auto& entry : scene->bodies) {
+            bodyChunkCount += static_cast<jlong>(entry.second.chunks.size());
+            for (const auto& chunkEntry : entry.second.chunks) {
+                bodyShapeCount += static_cast<jlong>(chunkEntry.second.shapes.size());
+            }
+        }
+
+        jlong globalShapeCount = 0;
+        for (const auto& entry : scene->globalChunks) {
+            globalShapeCount += static_cast<jlong>(entry.second.shapes.size());
+        }
+
+        b3Counters counters = b3World_GetCounters(scene->world);
+        stats[0] = static_cast<jlong>(scene->bodies.size());
+        stats[1] = bodyChunkCount;
+        stats[2] = bodyShapeCount;
+        stats[3] = static_cast<jlong>(scene->globalChunks.size());
+        stats[4] = globalShapeCount;
+        stats[5] = static_cast<jlong>(counters.contactCount);
+        stats[6] = static_cast<jlong>(counters.awakeContactCount);
+        stats[7] = static_cast<jlong>(counters.bodyCount);
+        stats[8] = static_cast<jlong>(counters.shapeCount);
+        stats[9] = static_cast<jlong>(scene->collisions.size());
+    }
+
+    const jsize length = env->GetArrayLength(store);
+    const jsize count = std::min<jsize>(length, static_cast<jsize>(stats.size()));
+    env->SetLongArrayRegion(store, 0, count, stats.data());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_changeBlock(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint x,
+    jint y,
+    jint z,
+    jint newState) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    const int sectionX = x >> 4;
+    const int sectionY = y >> 4;
+    const int sectionZ = z >> 4;
+    const int index = (x & 15) + ((z & 15) << 4) + ((y & 15) << 8);
+    const int64_t key = packSectionPos(sectionX, sectionY, sectionZ);
+
+    auto globalIt = scene->globalChunks.find(key);
+    if (globalIt != scene->globalChunks.end()) {
+        globalIt->second.states[index] = newState;
+        rebuildChunkShapes(
+            scene,
+            globalIt->second,
+            -1,
+            sectionX,
+            sectionY,
+            sectionZ,
+            origin(
+                static_cast<double>(sectionX << 4),
+                static_cast<double>(sectionY << 4),
+                static_cast<double>(sectionZ << 4)));
+    }
+
+    for (auto& entry : scene->bodies) {
+        auto chunkIt = entry.second.chunks.find(key);
+        if (chunkIt == entry.second.chunks.end()) {
+            continue;
+        }
+
+        chunkIt->second.states[index] = newState;
+        rebuildChunkShapes(scene, chunkIt->second, entry.first, sectionX, sectionY, sectionZ, entry.second.centerOfMass);
+        break;
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_newVoxelCollider(
+    JNIEnv* env,
+    jclass,
+    jdouble friction,
+    jdouble volume,
+    jdouble restitution,
+    jboolean isFluid,
+    jobject contactEvents) {
+    std::lock_guard<std::mutex> lock(gColliderMutex);
+
+    VoxelCollider collider;
+    collider.friction = static_cast<float>(friction);
+    collider.volume = static_cast<float>(volume);
+    collider.restitution = static_cast<float>(restitution);
+    collider.isFluid = isFluid;
+    if (contactEvents != nullptr) {
+        collider.contactEvents = env->NewGlobalRef(contactEvents);
+    }
+
+    gVoxelColliders.push_back(collider);
+    return static_cast<jint>(gVoxelColliders.size() - 1);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addVoxelColliderBox(
+    JNIEnv* env,
+    jclass,
+    jint index,
+    jdoubleArray boundsArray) {
+    std::array<double, 6> bounds{};
+    env->GetDoubleArrayRegion(boundsArray, 0, static_cast<jsize>(bounds.size()), bounds.data());
+
+    std::lock_guard<std::mutex> lock(gColliderMutex);
+    if (index < 0 || index >= static_cast<jint>(gVoxelColliders.size())) {
+        return;
+    }
+
+    gVoxelColliders[index].boxes.push_back(VoxelBox{
+        static_cast<float>(bounds[0]),
+        static_cast<float>(bounds[1]),
+        static_cast<float>(bounds[2]),
+        static_cast<float>(bounds[3]),
+        static_cast<float>(bounds[4]),
+        static_cast<float>(bounds[5]),
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_clearVoxelColliderBoxes(
+    JNIEnv*,
+    jclass,
+    jint index) {
+    std::lock_guard<std::mutex> lock(gColliderMutex);
+    if (index < 0 || index >= static_cast<jint>(gVoxelColliders.size())) {
+        return;
+    }
+
+    gVoxelColliders[index].boxes.clear();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setMassProperties(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jdouble mass,
+    jdoubleArray centerOfMassArray,
+    jdoubleArray inertiaTensorArray) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    BodyInfo* info = scene == nullptr ? nullptr : findBody(scene, id);
+    if (info == nullptr) {
+        return;
+    }
+
+    std::array<double, 3> center = readVector3Array(env, centerOfMassArray);
+    std::array<double, 9> inertiaArray = readMatrix3Array(env, inertiaTensorArray);
+
+    const LocalOrigin newCenterOfMass = origin(center[0], center[1], center[2]);
+    const bool centerChanged = !sameOrigin(info->centerOfMass, newCenterOfMass);
+    info->centerOfMass = newCenterOfMass;
+
+    b3Matrix3 inertia{};
+    inertia.cx = vec3(static_cast<float>(inertiaArray[0]), static_cast<float>(inertiaArray[3]), static_cast<float>(inertiaArray[6]));
+    inertia.cy = vec3(static_cast<float>(inertiaArray[1]), static_cast<float>(inertiaArray[4]), static_cast<float>(inertiaArray[7]));
+    inertia.cz = vec3(static_cast<float>(inertiaArray[2]), static_cast<float>(inertiaArray[5]), static_cast<float>(inertiaArray[8]));
+
+    // Sable's pose position is already the center of mass. Rapier receives mass properties
+    // with a zero local COM and stores the block-space COM separately for collider lookup.
+    setBodyMassData(info->body, static_cast<float>(mass), vec3(0.0f, 0.0f, 0.0f), inertia);
+
+    if (centerChanged) {
+        rebuildBodyChunks(scene, *info, id);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_teleportObject(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jdouble x,
+    jdouble y,
+    jdouble z,
+    jdouble qx,
+    jdouble qy,
+    jdouble qz,
+    jdouble qw) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, id);
+    if (B3_IS_NULL(body) || !b3Body_IsValid(body)) {
+        return;
+    }
+
+    b3Body_SetTransform(body, b3Pos{x, y, z}, quat(static_cast<float>(qx), static_cast<float>(qy), static_cast<float>(qz), static_cast<float>(qw)));
+    b3Body_SetAwake(body, true);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_wakeUpObject(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint id) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, id);
+    setAwakeIfRequested(body, true);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addLinearAngularVelocities(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint bodyId,
+    jdouble linearX,
+    jdouble linearY,
+    jdouble linearZ,
+    jdouble angularX,
+    jdouble angularY,
+    jdouble angularZ,
+    jboolean wakeUp) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, bodyId);
+    if (B3_IS_NULL(body) || !b3Body_IsValid(body)) {
+        return;
+    }
+
+    b3Vec3 linear = b3Body_GetLinearVelocity(body);
+    b3Vec3 angular = b3Body_GetAngularVelocity(body);
+    b3Body_SetLinearVelocity(body, vec3(linear.x + static_cast<float>(linearX), linear.y + static_cast<float>(linearY), linear.z + static_cast<float>(linearZ)));
+    b3Body_SetAngularVelocity(body, vec3(angular.x + static_cast<float>(angularX), angular.y + static_cast<float>(angularY), angular.z + static_cast<float>(angularZ)));
+    setAwakeIfRequested(body, wakeUp);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_clearCollisions(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr || scene->collisions.empty()) {
+        return env->NewDoubleArray(0);
+    }
+
+    jdoubleArray array = env->NewDoubleArray(static_cast<jsize>(scene->collisions.size()));
+    env->SetDoubleArrayRegion(array, 0, static_cast<jsize>(scene->collisions.size()), scene->collisions.data());
+    scene->collisions.clear();
+    return array;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_applyForce(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint bodyID,
+    jdouble x,
+    jdouble y,
+    jdouble z,
+    jdouble fx,
+    jdouble fy,
+    jdouble fz,
+    jboolean wakeUp) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, bodyID);
+    if (B3_IS_NULL(body) || !b3Body_IsValid(body)) {
+        return;
+    }
+
+    const b3Vec3 localPoint = vec3(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+    const b3Vec3 localImpulse = vec3(static_cast<float>(fx), static_cast<float>(fy), static_cast<float>(fz));
+    const b3Pos point = b3Body_GetWorldPoint(body, localPoint);
+    const b3Vec3 impulse = b3Body_GetWorldVector(body, localImpulse);
+    b3Body_ApplyLinearImpulse(body, impulse, point, wakeUp);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_applyForceAndTorque(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint bodyID,
+    jdouble fx,
+    jdouble fy,
+    jdouble fz,
+    jdouble tx,
+    jdouble ty,
+    jdouble tz,
+    jboolean wakeUp) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, bodyID);
+    if (B3_IS_NULL(body) || !b3Body_IsValid(body)) {
+        return;
+    }
+
+    const b3Vec3 impulse = b3Body_GetWorldVector(body, vec3(static_cast<float>(fx), static_cast<float>(fy), static_cast<float>(fz)));
+    const b3Vec3 torque = b3Body_GetWorldVector(body, vec3(static_cast<float>(tx), static_cast<float>(ty), static_cast<float>(tz)));
+    b3Body_ApplyLinearImpulseToCenter(body, impulse, wakeUp);
+    b3Body_ApplyAngularImpulse(body, torque, wakeUp);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_getLinearVelocity(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint bodyID,
+    jdoubleArray store) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, bodyID);
+    std::array<jdouble, 3> values{};
+    if (B3_IS_NON_NULL(body) && b3Body_IsValid(body)) {
+        b3Vec3 value = b3Body_GetLinearVelocity(body);
+        values = {value.x, value.y, value.z};
+    }
+    env->SetDoubleArrayRegion(store, 0, static_cast<jsize>(values.size()), values.data());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_getAngularVelocity(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint bodyID,
+    jdoubleArray store) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    b3BodyId body = scene == nullptr ? b3_nullBodyId : bodyForId(scene, bodyID);
+    std::array<jdouble, 3> values{};
+    if (B3_IS_NON_NULL(body) && b3Body_IsValid(body)) {
+        b3Vec3 value = b3Body_GetAngularVelocity(body);
+        values = {value.x, value.y, value.z};
+    }
+    env->SetDoubleArrayRegion(store, 0, static_cast<jsize>(values.size()), values.data());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_createKinematicContraption(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint,
+    jint id,
+    jdoubleArray pose) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    createBody(scene, id, b3_kinematicBody, readPoseArray(env, pose));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeKinematicContraption(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint id) {
+    Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeSubLevel(nullptr, nullptr, sceneHandle, id);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setKinematicContraptionTransform(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jdoubleArray centerOfMass,
+    jdoubleArray pose,
+    jdoubleArray velocities) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    BodyInfo* info = scene == nullptr ? nullptr : findBody(scene, id);
+    if (info == nullptr || B3_IS_NULL(info->body) || !b3Body_IsValid(info->body)) {
+        return;
+    }
+
+    std::array<double, 3> center = readVector3Array(env, centerOfMass);
+    std::array<double, 7> poseValues = readPoseArray(env, pose);
+    std::array<double, 6> velocityValues{};
+    env->GetDoubleArrayRegion(velocities, 0, static_cast<jsize>(velocityValues.size()), velocityValues.data());
+
+    const LocalOrigin newCenterOfMass = origin(center[0], center[1], center[2]);
+    const bool centerChanged = !sameOrigin(info->centerOfMass, newCenterOfMass);
+    info->centerOfMass = newCenterOfMass;
+    b3Body_SetTransform(info->body, b3Pos{poseValues[0], poseValues[1], poseValues[2]}, quat(static_cast<float>(poseValues[3]), static_cast<float>(poseValues[4]), static_cast<float>(poseValues[5]), static_cast<float>(poseValues[6])));
+    b3Body_SetLinearVelocity(info->body, vec3(static_cast<float>(velocityValues[0]), static_cast<float>(velocityValues[1]), static_cast<float>(velocityValues[2])));
+    b3Body_SetAngularVelocity(info->body, vec3(static_cast<float>(velocityValues[3]), static_cast<float>(velocityValues[4]), static_cast<float>(velocityValues[5])));
+    b3Body_SetAwake(info->body, true);
+
+    if (centerChanged) {
+        rebuildBodyChunks(scene, *info, id);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addKinematicContraptionChunkSection(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jint id,
+    jint x,
+    jint y,
+    jint z,
+    jintArray data) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    BodyInfo* info = scene == nullptr ? nullptr : findBody(scene, id);
+    if (info == nullptr) {
+        return;
+    }
+
+    addChunkToBody(scene, *info, id, x, y, z, data, env);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_configFrequencyAndDamping(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jdouble contactNaturalFrequency,
+    jdouble contactDampingRatio) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    scene->contactHertz = static_cast<float>(contactNaturalFrequency);
+    scene->contactDampingRatio = static_cast<float>(contactDampingRatio);
+    b3World_SetContactTuning(scene->world, scene->contactHertz, scene->contactDampingRatio, scene->contactSpeed);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_configSolverIterations(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint,
+    jint pgsIterations,
+    jint stabilizationIterations) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    scene->subStepCount = std::max(1, static_cast<int>(pgsIterations + stabilizationIterations));
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_configMinIslandSize(
+    JNIEnv*,
+    jclass,
+    jlong,
+    jint) {
+}

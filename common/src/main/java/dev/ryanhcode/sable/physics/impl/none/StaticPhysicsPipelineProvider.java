@@ -9,6 +9,11 @@ import org.jetbrains.annotations.NotNull;
 public final class StaticPhysicsPipelineProvider implements PhysicsPipelineProvider {
 
     @Override
+    public @NotNull String id() {
+        return "static";
+    }
+
+    @Override
     public @NotNull PhysicsPipeline createPipeline(@NotNull final ServerLevel level) {
         return new StaticPhysicsPipeline();
     }

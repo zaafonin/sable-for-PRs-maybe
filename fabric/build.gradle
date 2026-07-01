@@ -7,6 +7,7 @@ plugins {
 }
 
 evaluationDependsOn(":sable_rapier")
+evaluationDependsOn(":sable_box3d")
 tasks.register("remapRapierJar", RemapJarTask) {
     def rapier = project(":sable_rapier")
     def jar = rapier.tasks.named("jar", Jar)
@@ -15,10 +16,19 @@ tasks.register("remapRapierJar", RemapJarTask) {
     inputFile = jar.flatMap { it.archiveFile }
     archiveFileName = jar.flatMap { it.archiveFileName }
 }
+tasks.register("remapBox3dJar", RemapJarTask) {
+    def box3d = project(":sable_box3d")
+    def jar = box3d.tasks.named("jar", Jar)
+    dependsOn(jar)
+
+    inputFile = jar.flatMap { it.archiveFile }
+    archiveFileName = jar.flatMap { it.archiveFileName }
+}
 
 remapJar {
-    dependsOn "remapRapierJar"
+    dependsOn "remapRapierJar", "remapBox3dJar"
     nestedJars.from(remapRapierJar.archiveFile)
+    nestedJars.from(remapBox3dJar.archiveFile)
 }
 
 dependencies {
@@ -47,6 +57,7 @@ dependencies {
     modCompileOnly("foundry.imguimc:imguimc-fabric-${project.minecraft_version}:${project.imguimc_version}")
 
     runtimeOnly(project(path: ":sable_rapier", configuration: "runtimeElements"))
+    runtimeOnly(project(path: ":sable_box3d", configuration: "runtimeElements"))
 
     include(modApi("fuzs.forgeconfigapiport:forgeconfigapiport-fabric:${forgeconfigapiport_version}")) //source: https://github.com/Fuzss/forgeconfigapiport-fabric
 }

@@ -8,6 +8,11 @@ import org.jetbrains.annotations.NotNull;
 public final class RapierPhysicsPipelineProvider implements PhysicsPipelineProvider {
 
     @Override
+    public @NotNull String id() {
+        return "rapier";
+    }
+
+    @Override
     public @NotNull PhysicsPipeline createPipeline(@NotNull final ServerLevel level) {
         return new RapierPhysicsPipeline(level);
     }

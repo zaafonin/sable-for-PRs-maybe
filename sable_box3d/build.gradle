@@ -1,0 +1,134 @@
+plugins {
+    id 'multiloader-common'
+    id 'net.neoforged.moddev'
+}
+
+def generatedNativesRoot = project.layout.buildDirectory.dir("generated/resources/box3dNatives")
+def nativesDir = generatedNativesRoot.map { it.dir("natives/sable_box3d") }
+def nativeSourceDir = file("src/main/native")
+def configuredBox3dSourceDir = findProperty("box3dSourceDir") ?: System.getenv("BOX3D_SOURCE_DIR")
+def bundledBox3dSourceDir = file("src/main/native/box3d")
+def box3dSourceDir = configuredBox3dSourceDir != null ? file(configuredBox3dSourceDir) : bundledBox3dSourceDir
+def cmakeBuildDir = project.layout.buildDirectory.dir("cmake/host").get().asFile
+def cmakeOutDir = file("$cmakeBuildDir/out")
+def detectedArch = System.getProperty("os.arch")
+def hostArch = detectedArch == "arm" || detectedArch.startsWith("aarch64") ? "aarch64" : "x86_64"
+def osName = System.getProperty("os.name").toLowerCase()
+def hostOsName = osName.contains("win") ? "windows" : (osName.contains("mac") || osName.contains("darwin") ? "macos" : "linux")
+def hostExt = hostOsName == "windows" ? "dll" : (hostOsName == "macos" ? "dylib" : "so")
+def hostLibPrefix = hostOsName == "windows" ? "" : "lib"
+def nativeNameForHost = "sable_box3d_${hostArch}_${hostOsName}.${hostExt}"
+def builtLibraryForHost = file("$cmakeOutDir/${hostLibPrefix}sable_box3d.${hostExt}")
+
+tasks.register("configureBox3dNative", Exec) {
+    group = "box3d"
+    description = "Configures the host Box3D JNI native build."
+
+    inputs.dir(nativeSourceDir)
+    inputs.dir(box3dSourceDir)
+    outputs.dir(cmakeBuildDir)
+
+    doFirst {
+        if (!box3dSourceDir.exists()) {
+            throw new GradleException("Box3D source directory not found: ${box3dSourceDir}. Run 'git submodule update --init sable_box3d/src/main/native/box3d', or set -Pbox3dSourceDir=/path/to/box3d / BOX3D_SOURCE_DIR.")
+        }
+    }
+
+    commandLine "cmake",
+            "-S", nativeSourceDir.absolutePath,
+            "-B", cmakeBuildDir.absolutePath,
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+            "-DBOX3D_SOURCE_DIR=${box3dSourceDir.absolutePath}",
+            "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${cmakeOutDir.absolutePath}",
+            "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${cmakeOutDir.absolutePath}"
+}
+
+tasks.register("buildBox3dNative", Exec) {
+    group = "box3d"
+    description = "Builds the host Box3D JNI native library."
+    dependsOn configureBox3dNative
+
+    inputs.dir(nativeSourceDir)
+    inputs.dir(box3dSourceDir)
+    outputs.file(builtLibraryForHost)
+
+    commandLine "cmake", "--build", cmakeBuildDir.absolutePath, "--config", "RelWithDebInfo", "--target", "sable_box3d"
+}
+
+tasks.register("copyBox3dNative", Copy) {
+    group = "box3d"
+    description = "Copies the host Box3D JNI native into resources."
+    dependsOn buildBox3dNative
+
+    into nativesDir
+    from(builtLibraryForHost) {
+        rename { nativeNameForHost }
+    }
+}
+
+tasks.register("buildBox3dNatives") {
+    group = "build"
+    description = "Builds and copies the host Box3D native library."
+    dependsOn copyBox3dNative
+}
+
+tasks.named("processResources") {
+    dependsOn copyBox3dNative
+    from(generatedNativesRoot)
+}
+
+repositories {
+    mavenCentral()
+}
+
+neoForge {
+    neoFormVersion = neo_form_version
+
+    parchment {
+        minecraftVersion = parchment_minecraft
+        mappingsVersion = parchment_version
+    }
+}
+
+configurations {
+    commonJava {
+        canBeResolved = false
+        canBeConsumed = true
+    }
+    commonResources {
+        canBeResolved = false
+        canBeConsumed = true
+    }
+}
+
+dependencies {
+    compileOnly(project(':common')) {
+        capabilities {
+            requireCapability "$group:$mod_id"
+        }
+    }
+
+    compileOnly "dev.ryanhcode.sable-companion:sable-companion-common-$minecraft_version:$sable_companion_version"
+    compileOnly "org.lz4:lz4-java:1.8.0"
+}
+
+jar {
+    manifest {
+        attributes(
+                'Specification-Title'   : mod_name,
+                'Specification-Vendor'  : mod_author,
+                'Specification-Version' : project.jar.archiveVersion,
+                'Implementation-Title'  : project.name,
+                'Implementation-Version': project.jar.archiveVersion,
+                'Implementation-Vendor' : mod_author,
+                'Built-On-Minecraft'    : minecraft_version,
+                'FMLModType': "GAMELIBRARY",
+                "Automatic-Module-Name": "sable_box3d"
+        )
+    }
+}
+
+artifacts {
+    commonJava sourceSets.main.java.sourceDirectories.singleFile
+    commonResources sourceSets.main.resources.sourceDirectories.singleFile
+}
