@@ -42,5 +42,24 @@ public class SubLevelSettingsScreen extends OptionsSubScreen {
                     }
                 }
         ));
+
+        final ModConfigSpec.Range<?> box3dRange = SableServerConfig.BOX3D_INTERNAL_SUBSTEPS.getSpec().getRange();
+        this.list.addBig(new OptionInstance<>(
+                "options.box3d_internal_substeps",
+                OptionInstance.cachedConstantTooltip(Component.translatable("options.box3d_internal_substeps.tooltip")),
+                (component, substeps) -> Options.genericValueLabel(component, Component.translatable("options.box3d_internal_substeps_template", substeps)),
+                new OptionInstance.IntRange((Integer) box3dRange.getMin(), (Integer) box3dRange.getMax(), false),
+                SubLevelContainer.getContainer(singleplayerServer.overworld()).physicsSystem().getConfig().box3dInternalSubsteps,
+                steps -> {
+                    SableServerConfig.BOX3D_INTERNAL_SUBSTEPS.set(steps);
+                    SableServerConfig.SPEC.save();
+                    for (final ServerLevel level : singleplayerServer.getAllLevels()) {
+                        final SubLevelPhysicsSystem physicsSystem = SubLevelContainer.getContainer(level).physicsSystem();
+                        final PhysicsConfigData config = physicsSystem.getConfig();
+                        config.updateFromConfig();
+                        physicsSystem.getPipeline().updateConfigFrom(config);
+                    }
+                }
+        ));
     }
 }

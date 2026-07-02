@@ -148,13 +148,28 @@ There is an important Rapier-vs-Box3D ownership difference here. Rapier's native
 Remaining intentional gaps:
 
 - no ropes
-- no constraints
 - no buoyancy
 - no Java block collision callbacks in solver contact handling
 - no Rapier-equivalent face/edge seam filtering
 - no contact tangent velocity/fake velocity hook equivalent
 - collision effects use Box3D hit approach speed, not Rapier's contact force magnitude
 - kinematic contraption mounting is not equivalent to Rapier's parent-body collider attachment
+
+## Box3D constraints
+
+Sable's constraint API is Rapier-shaped. Rapier uses generic joints with per-axis locks, limits, motors, mutable frames, and a Sable-side joint table that updates anchors from block-space positions minus each sublevel's center of mass.
+
+Box3D has typed joints instead of a public generic 6-DOF joint, so the bridge maps the common cases:
+
+- rotary constraints -> `b3RevoluteJoint`
+- fixed constraints -> `b3WeldJoint`
+- free constraints -> a no-force `b3MotorJoint` handle
+- generic all axes locked -> `b3WeldJoint`
+- generic all linear locked, angular free -> `b3SphericalJoint`
+- generic all linear locked with one angular axis free -> `b3RevoluteJoint`
+- generic all angular locked with one linear axis free -> `b3PrismaticJoint`
+
+The Box3D bridge stores the original Sable-space frames and refreshes Box3D local frames before each physics step, matching Rapier's center-of-mass-relative anchor update. Limits and motors are forwarded for represented hinge/slider/spherical axes. Other generic lock masks currently return no handle because Box3D cannot express them directly without composing several joints and carefully coordinating limits/motors. `getJointImpulses()` returns Box3D's current constraint force/torque values, not Rapier's stored impulse vector.
 
 ## Likely causes of the observed behavior
 
@@ -181,6 +196,23 @@ Most likely causes:
 - Missing solver hooks means Sable material callbacks, restitution/friction overrides, and fake velocities are incomplete.
 - The old impulse conversion treated local impulses as world impulses.
 - The old mass center mismatch made rotations and contact response physically inconsistent.
+
+### Springy settling
+
+Box3D contact tuning is timestep-sensitive. Internally, Box3D clamps contact hertz to `0.125 / internalDt`. With Sable's default 2 physics substeps per game tick and the old Box3D default of 4 internal substeps, the requested 40 Hz Sable contact spring was clamped to 20 Hz. Tall structures therefore sat on a softer contact spring than the config implied.
+
+The Box3D bridge exposes native internal substeps separately from Sable's own physics ticks. The default is 6 because it is a practical compromise: 4 is cheaper, while 8 noticeably improves tall-stack stability but can push the server over the 50 mspt target.
+
+For runtime testing:
+
+```text
+/sable config box3d_internal_substeps 4
+/sable config box3d_internal_substeps 6
+/sable config box3d_internal_substeps 8
+/sable config contact_spring_damping_ratio 10
+```
+
+For persistent configuration, set `box3d_internal_substeps` in Sable's server config. Lowering `contact_spring_natural_frequency` reduces aggressiveness but increases visible clipping. Increasing Sable's own `/sable config substeps` also helps, but it reruns the Java-side physics tick work more often; increasing Box3D internal substeps is the cheaper first lever.
 
 ### Slow simulation
 

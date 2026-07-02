@@ -1,6 +1,5 @@
 package dev.ryanhcode.sable.physics.config;
 
-import dev.ryanhcode.sable.SableConfig;
 import dev.ryanhcode.sable.SableServerConfig;
 
 public class PhysicsConfigData {
@@ -32,7 +31,13 @@ public class PhysicsConfigData {
      */
     public int substepsPerTick = 2;
 
+    /**
+     * Box3D solver substeps run inside each Sable physics tick.
+     */
+    public int box3dInternalSubsteps = 6;
+
     public void updateFromConfig() {
         this.substepsPerTick = SableServerConfig.SUB_LEVEL_SUBSTEPS_PER_TICK.getAsInt();
+        this.box3dInternalSubsteps = SableServerConfig.BOX3D_INTERNAL_SUBSTEPS.getAsInt();
     }
 }

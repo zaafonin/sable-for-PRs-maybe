@@ -67,21 +67,49 @@ struct LocalOrigin {
     double z = 0.0;
 };
 
+struct ConstraintFrameInfo {
+    LocalOrigin position;
+    b3Quat rotation = b3Quat{b3Vec3{0.0f, 0.0f, 0.0f}, 1.0f};
+};
+
 struct BodyInfo {
     b3BodyId body = b3_nullBodyId;
     LocalOrigin centerOfMass;
     std::unordered_map<int64_t, ChunkShapes> chunks;
 };
 
+enum class ConstraintKind {
+    Fixed,
+    Free,
+    Rotary,
+    GenericWeld,
+    GenericSpherical,
+    GenericRevolute,
+    GenericPrismatic,
+    GenericMotor,
+};
+
+struct ConstraintInfo {
+    b3JointId joint = b3_nullJointId;
+    ConstraintKind kind = ConstraintKind::Free;
+    int primaryAxis = 0;
+    int bodyIdA = -1;
+    int bodyIdB = -1;
+    ConstraintFrameInfo frameA;
+    ConstraintFrameInfo frameB;
+};
+
 struct Box3DScene {
     b3WorldId world = b3_nullWorldId;
+    b3BodyId groundBody = b3_nullBodyId;
     float universalDrag = 0.0f;
     float contactHertz = 30.0f;
     float contactDampingRatio = 5.0f;
     float contactSpeed = 3.0f;
-    int subStepCount = 4;
+    int subStepCount = 6;
     std::unordered_map<int, BodyInfo> bodies;
     std::unordered_map<int64_t, ChunkShapes> globalChunks;
+    std::unordered_map<uint64_t, ConstraintInfo> constraints;
     std::vector<DirtyChunk> dirtyChunks;
     std::vector<double> collisions;
 };
@@ -148,6 +176,187 @@ BodyInfo* findBody(Box3DScene* scene, int id) {
 b3BodyId bodyForId(Box3DScene* scene, int id) {
     BodyInfo* info = findBody(scene, id);
     return info == nullptr ? b3_nullBodyId : info->body;
+}
+
+b3BodyId constraintBodyForId(Box3DScene* scene, int id) {
+    if (id == -1) {
+        return scene->groundBody;
+    }
+
+    return bodyForId(scene, id);
+}
+
+LocalOrigin centerOfMassForId(Box3DScene* scene, int id) {
+    BodyInfo* info = id == -1 ? nullptr : findBody(scene, id);
+    return info == nullptr ? LocalOrigin{} : info->centerOfMass;
+}
+
+uint64_t jointKey(b3JointId joint) {
+    return b3StoreJointId(joint);
+}
+
+int countBits(int value) {
+    int count = 0;
+    while (value != 0) {
+        count += value & 1;
+        value >>= 1;
+    }
+    return count;
+}
+
+b3Vec3 normalizeOr(b3Vec3 value, b3Vec3 fallback) {
+    const float length = std::sqrt(value.x * value.x + value.y * value.y + value.z * value.z);
+    if (length <= 1.0e-6f) {
+        return fallback;
+    }
+
+    const float inv = 1.0f / length;
+    return vec3(value.x * inv, value.y * inv, value.z * inv);
+}
+
+b3Quat normalizeQuat(b3Quat value) {
+    const float length = std::sqrt(value.v.x * value.v.x + value.v.y * value.v.y + value.v.z * value.v.z + value.s * value.s);
+    if (length <= 1.0e-6f) {
+        return quat(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+
+    const float inv = 1.0f / length;
+    return quat(value.v.x * inv, value.v.y * inv, value.v.z * inv, value.s * inv);
+}
+
+b3Quat mulQuat(b3Quat a, b3Quat b) {
+    return normalizeQuat(quat(
+        a.s * b.v.x + a.v.x * b.s + a.v.y * b.v.z - a.v.z * b.v.y,
+        a.s * b.v.y - a.v.x * b.v.z + a.v.y * b.s + a.v.z * b.v.x,
+        a.s * b.v.z + a.v.x * b.v.y - a.v.y * b.v.x + a.v.z * b.s,
+        a.s * b.s - a.v.x * b.v.x - a.v.y * b.v.y - a.v.z * b.v.z));
+}
+
+b3Quat rotationBetween(b3Vec3 from, b3Vec3 to) {
+    from = normalizeOr(from, vec3(0.0f, 0.0f, 1.0f));
+    to = normalizeOr(to, vec3(0.0f, 0.0f, 1.0f));
+
+    const float dot = from.x * to.x + from.y * to.y + from.z * to.z;
+    if (dot > 0.999999f) {
+        return quat(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+
+    if (dot < -0.999999f) {
+        b3Vec3 axis = std::abs(from.x) < 0.9f
+            ? vec3(1.0f, 0.0f, 0.0f)
+            : vec3(0.0f, 1.0f, 0.0f);
+        axis = normalizeOr(vec3(
+            from.y * axis.z - from.z * axis.y,
+            from.z * axis.x - from.x * axis.z,
+            from.x * axis.y - from.y * axis.x), vec3(1.0f, 0.0f, 0.0f));
+        return quat(axis.x, axis.y, axis.z, 0.0f);
+    }
+
+    const b3Vec3 cross = vec3(
+        from.y * to.z - from.z * to.y,
+        from.z * to.x - from.x * to.z,
+        from.x * to.y - from.y * to.x);
+    return normalizeQuat(quat(cross.x, cross.y, cross.z, 1.0f + dot));
+}
+
+b3Vec3 axisVector(int axis) {
+    switch (axis) {
+        case 0:
+            return vec3(1.0f, 0.0f, 0.0f);
+        case 1:
+            return vec3(0.0f, 1.0f, 0.0f);
+        default:
+            return vec3(0.0f, 0.0f, 1.0f);
+    }
+}
+
+b3Quat box3dFrameRotation(const ConstraintInfo& info, b3Quat publicRotation) {
+    if (info.kind == ConstraintKind::GenericRevolute && info.primaryAxis >= 3) {
+        const int axis = info.primaryAxis - 3;
+        return mulQuat(publicRotation, rotationBetween(vec3(0.0f, 0.0f, 1.0f), axisVector(axis)));
+    }
+
+    if (info.kind == ConstraintKind::GenericPrismatic && info.primaryAxis < 3) {
+        return mulQuat(publicRotation, rotationBetween(vec3(1.0f, 0.0f, 0.0f), axisVector(info.primaryAxis)));
+    }
+
+    return publicRotation;
+}
+
+b3Transform constraintFrame(Box3DScene* scene, int bodyId, double x, double y, double z, b3Quat rotation) {
+    const LocalOrigin center = centerOfMassForId(scene, bodyId);
+    return transform(
+        vec3(
+            static_cast<float>(x - center.x),
+            static_cast<float>(y - center.y),
+            static_cast<float>(z - center.z)),
+        normalizeQuat(rotation));
+}
+
+ConstraintFrameInfo constraintFrameInfo(double x, double y, double z, b3Quat rotation) {
+    return ConstraintFrameInfo{origin(x, y, z), normalizeQuat(rotation)};
+}
+
+b3Transform constraintFrame(Box3DScene* scene, int bodyId, const ConstraintFrameInfo& frame) {
+    return constraintFrame(scene, bodyId, frame.position.x, frame.position.y, frame.position.z, frame.rotation);
+}
+
+void configureJointBase(
+    b3JointDef& base,
+    b3BodyId bodyA,
+    b3BodyId bodyB,
+    b3Transform frameA,
+    b3Transform frameB,
+    bool collideConnected) {
+    base.bodyIdA = bodyA;
+    base.bodyIdB = bodyB;
+    base.localFrameA = frameA;
+    base.localFrameB = frameB;
+    base.constraintHertz = 550.0f;
+    base.constraintDampingRatio = 4.0f;
+    base.collideConnected = collideConnected;
+}
+
+jlong storeConstraint(Box3DScene* scene, b3JointId joint, ConstraintKind kind, int primaryAxis, int bodyIdA, int bodyIdB, ConstraintFrameInfo frameA, ConstraintFrameInfo frameB) {
+    if (B3_IS_NULL(joint) || !b3Joint_IsValid(joint)) {
+        return 0;
+    }
+
+    const uint64_t key = jointKey(joint);
+    scene->constraints[key] = ConstraintInfo{joint, kind, primaryAxis, bodyIdA, bodyIdB, frameA, frameB};
+    return static_cast<jlong>(key);
+}
+
+ConstraintInfo* findConstraint(Box3DScene* scene, jlong handle) {
+    auto it = scene->constraints.find(static_cast<uint64_t>(handle));
+    if (it == scene->constraints.end()) {
+        return nullptr;
+    }
+
+    if (B3_IS_NULL(it->second.joint) || !b3Joint_IsValid(it->second.joint)) {
+        scene->constraints.erase(it);
+        return nullptr;
+    }
+
+    return &it->second;
+}
+
+void refreshConstraint(Box3DScene* scene, ConstraintInfo& info) {
+    b3Joint_SetLocalFrameA(info.joint, constraintFrame(scene, info.bodyIdA, info.frameA));
+    b3Joint_SetLocalFrameB(info.joint, constraintFrame(scene, info.bodyIdB, info.frameB));
+}
+
+void refreshConstraints(Box3DScene* scene) {
+    for (auto it = scene->constraints.begin(); it != scene->constraints.end();) {
+        ConstraintInfo& info = it->second;
+        if (B3_IS_NULL(info.joint) || !b3Joint_IsValid(info.joint)) {
+            it = scene->constraints.erase(it);
+            continue;
+        }
+
+        refreshConstraint(scene, info);
+        ++it;
+    }
 }
 
 void markChunkDirty(Box3DScene* scene, ChunkShapes& chunk, bool global, int bodyId, int sectionX, int sectionY, int sectionZ) {
@@ -774,6 +983,12 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_B
     scene->universalDrag = static_cast<float>(universalDrag);
     scene->world = b3CreateWorld(&worldDef);
 
+    b3BodyDef groundDef = b3DefaultBodyDef();
+    groundDef.type = b3_staticBody;
+    groundDef.position = b3Pos{0.0, 0.0, 0.0};
+    groundDef.rotation = quat(0.0f, 0.0f, 0.0f, 1.0f);
+    scene->groundBody = b3CreateBody(scene->world, &groundDef);
+
     return reinterpret_cast<jlong>(scene);
 }
 
@@ -795,6 +1010,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     }
 
     flushDirtyChunks(scene);
+    refreshConstraints(scene);
     b3World_Step(scene->world, static_cast<float>(timeStep), scene->subStepCount);
     collectCollisions(scene);
 }
@@ -817,6 +1033,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         destroyBodyInfo(entry.second);
     }
     scene->bodies.clear();
+    scene->constraints.clear();
     scene->dirtyChunks.clear();
 
     if (B3_IS_NON_NULL(scene->world)) {
@@ -1436,6 +1653,430 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     addChunkToBody(scene, *info, id, x, y, z, data, env);
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addRotaryConstraint(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint idA,
+    jint idB,
+    jdouble localXA,
+    jdouble localYA,
+    jdouble localZA,
+    jdouble localXB,
+    jdouble localYB,
+    jdouble localZB,
+    jdouble axisXA,
+    jdouble axisYA,
+    jdouble axisZA,
+    jdouble axisXB,
+    jdouble axisYB,
+    jdouble axisZB) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return 0;
+    }
+
+    const b3BodyId bodyA = constraintBodyForId(scene, idA);
+    const b3BodyId bodyB = constraintBodyForId(scene, idB);
+    if (B3_IS_NULL(bodyA) || B3_IS_NULL(bodyB) || !b3Body_IsValid(bodyA) || !b3Body_IsValid(bodyB)) {
+        return 0;
+    }
+
+    b3RevoluteJointDef def = b3DefaultRevoluteJointDef();
+    const b3Quat frameA = rotationBetween(vec3(0.0f, 0.0f, 1.0f), vec3(static_cast<float>(axisXA), static_cast<float>(axisYA), static_cast<float>(axisZA)));
+    const b3Quat frameB = rotationBetween(vec3(0.0f, 0.0f, 1.0f), vec3(static_cast<float>(axisXB), static_cast<float>(axisYB), static_cast<float>(axisZB)));
+    const ConstraintFrameInfo localFrameA = constraintFrameInfo(localXA, localYA, localZA, frameA);
+    const ConstraintFrameInfo localFrameB = constraintFrameInfo(localXB, localYB, localZB, frameB);
+    configureJointBase(
+        def.base,
+        bodyA,
+        bodyB,
+        constraintFrame(scene, idA, localFrameA),
+        constraintFrame(scene, idB, localFrameB),
+        true);
+
+    return storeConstraint(scene, b3CreateRevoluteJoint(scene->world, &def), ConstraintKind::Rotary, 3, idA, idB, localFrameA, localFrameB);
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addFixedConstraint(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint idA,
+    jint idB,
+    jdouble localXA,
+    jdouble localYA,
+    jdouble localZA,
+    jdouble localXB,
+    jdouble localYB,
+    jdouble localZB,
+    jdouble localQX,
+    jdouble localQY,
+    jdouble localQZ,
+    jdouble localQW) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return 0;
+    }
+
+    const b3BodyId bodyA = constraintBodyForId(scene, idA);
+    const b3BodyId bodyB = constraintBodyForId(scene, idB);
+    if (B3_IS_NULL(bodyA) || B3_IS_NULL(bodyB) || !b3Body_IsValid(bodyA) || !b3Body_IsValid(bodyB)) {
+        return 0;
+    }
+
+    b3WeldJointDef def = b3DefaultWeldJointDef();
+    def.linearHertz = 550.0f;
+    def.angularHertz = 550.0f;
+    def.linearDampingRatio = 4.0f;
+    def.angularDampingRatio = 4.0f;
+    const ConstraintFrameInfo localFrameA = constraintFrameInfo(localXA, localYA, localZA, quat(static_cast<float>(localQX), static_cast<float>(localQY), static_cast<float>(localQZ), static_cast<float>(localQW)));
+    const ConstraintFrameInfo localFrameB = constraintFrameInfo(localXB, localYB, localZB, quat(0.0f, 0.0f, 0.0f, 1.0f));
+    configureJointBase(
+        def.base,
+        bodyA,
+        bodyB,
+        constraintFrame(scene, idA, localFrameA),
+        constraintFrame(scene, idB, localFrameB),
+        false);
+
+    return storeConstraint(scene, b3CreateWeldJoint(scene->world, &def), ConstraintKind::Fixed, -1, idA, idB, localFrameA, localFrameB);
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addFreeConstraint(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint idA,
+    jint idB,
+    jdouble localXA,
+    jdouble localYA,
+    jdouble localZA,
+    jdouble localXB,
+    jdouble localYB,
+    jdouble localZB,
+    jdouble localQX,
+    jdouble localQY,
+    jdouble localQZ,
+    jdouble localQW) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return 0;
+    }
+
+    const b3BodyId bodyA = constraintBodyForId(scene, idA);
+    const b3BodyId bodyB = constraintBodyForId(scene, idB);
+    if (B3_IS_NULL(bodyA) || B3_IS_NULL(bodyB) || !b3Body_IsValid(bodyA) || !b3Body_IsValid(bodyB)) {
+        return 0;
+    }
+
+    b3MotorJointDef def = b3DefaultMotorJointDef();
+    const ConstraintFrameInfo localFrameA = constraintFrameInfo(localXA, localYA, localZA, quat(static_cast<float>(localQX), static_cast<float>(localQY), static_cast<float>(localQZ), static_cast<float>(localQW)));
+    const ConstraintFrameInfo localFrameB = constraintFrameInfo(localXB, localYB, localZB, quat(0.0f, 0.0f, 0.0f, 1.0f));
+    configureJointBase(
+        def.base,
+        bodyA,
+        bodyB,
+        constraintFrame(scene, idA, localFrameA),
+        constraintFrame(scene, idB, localFrameB),
+        true);
+
+    return storeConstraint(scene, b3CreateMotorJoint(scene->world, &def), ConstraintKind::Free, -1, idA, idB, localFrameA, localFrameB);
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addGenericConstraint(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jint idA,
+    jint idB,
+    jdouble localXA,
+    jdouble localYA,
+    jdouble localZA,
+    jdouble localQXA,
+    jdouble localQYA,
+    jdouble localQZA,
+    jdouble localQWA,
+    jdouble localXB,
+    jdouble localYB,
+    jdouble localZB,
+    jdouble localQXB,
+    jdouble localQYB,
+    jdouble localQZB,
+    jdouble localQWB,
+    jint lockedAxesMask) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return 0;
+    }
+
+    const b3BodyId bodyA = constraintBodyForId(scene, idA);
+    const b3BodyId bodyB = constraintBodyForId(scene, idB);
+    if (B3_IS_NULL(bodyA) || B3_IS_NULL(bodyB) || !b3Body_IsValid(bodyA) || !b3Body_IsValid(bodyB)) {
+        return 0;
+    }
+
+    const int linearMask = lockedAxesMask & 0x7;
+    const int angularMask = (lockedAxesMask >> 3) & 0x7;
+    const b3Quat rotationA = quat(static_cast<float>(localQXA), static_cast<float>(localQYA), static_cast<float>(localQZA), static_cast<float>(localQWA));
+    const b3Quat rotationB = quat(static_cast<float>(localQXB), static_cast<float>(localQYB), static_cast<float>(localQZB), static_cast<float>(localQWB));
+    const ConstraintFrameInfo localFrameA = constraintFrameInfo(localXA, localYA, localZA, rotationA);
+    const ConstraintFrameInfo localFrameB = constraintFrameInfo(localXB, localYB, localZB, rotationB);
+
+    if (lockedAxesMask == 0) {
+        b3MotorJointDef def = b3DefaultMotorJointDef();
+        configureJointBase(
+            def.base,
+            bodyA,
+            bodyB,
+            constraintFrame(scene, idA, localFrameA),
+            constraintFrame(scene, idB, localFrameB),
+            true);
+        return storeConstraint(scene, b3CreateMotorJoint(scene->world, &def), ConstraintKind::GenericMotor, -1, idA, idB, localFrameA, localFrameB);
+    }
+
+    if ((lockedAxesMask & 0x3f) == 0x3f) {
+        b3WeldJointDef def = b3DefaultWeldJointDef();
+        def.linearHertz = 550.0f;
+        def.angularHertz = 550.0f;
+        def.linearDampingRatio = 4.0f;
+        def.angularDampingRatio = 4.0f;
+        configureJointBase(
+            def.base,
+            bodyA,
+            bodyB,
+            constraintFrame(scene, idA, localFrameA),
+            constraintFrame(scene, idB, localFrameB),
+            true);
+        return storeConstraint(scene, b3CreateWeldJoint(scene->world, &def), ConstraintKind::GenericWeld, -1, idA, idB, localFrameA, localFrameB);
+    }
+
+    if (linearMask == 0x7 && angularMask == 0) {
+        b3SphericalJointDef def = b3DefaultSphericalJointDef();
+        configureJointBase(
+            def.base,
+            bodyA,
+            bodyB,
+            constraintFrame(scene, idA, localFrameA),
+            constraintFrame(scene, idB, localFrameB),
+            true);
+        return storeConstraint(scene, b3CreateSphericalJoint(scene->world, &def), ConstraintKind::GenericSpherical, -1, idA, idB, localFrameA, localFrameB);
+    }
+
+    if (linearMask == 0x7 && countBits(angularMask) == 2) {
+        const int freeAxis = (~angularMask) & 0x7;
+        const int axis = freeAxis == 1 ? 0 : freeAxis == 2 ? 1 : 2;
+        const b3Quat axisRotation = rotationBetween(vec3(0.0f, 0.0f, 1.0f), axisVector(axis));
+        const ConstraintFrameInfo axisFrameA = constraintFrameInfo(localXA, localYA, localZA, mulQuat(rotationA, axisRotation));
+        const ConstraintFrameInfo axisFrameB = constraintFrameInfo(localXB, localYB, localZB, mulQuat(rotationB, axisRotation));
+        b3RevoluteJointDef def = b3DefaultRevoluteJointDef();
+        configureJointBase(
+            def.base,
+            bodyA,
+            bodyB,
+            constraintFrame(scene, idA, axisFrameA),
+            constraintFrame(scene, idB, axisFrameB),
+            true);
+        return storeConstraint(scene, b3CreateRevoluteJoint(scene->world, &def), ConstraintKind::GenericRevolute, axis + 3, idA, idB, axisFrameA, axisFrameB);
+    }
+
+    if (angularMask == 0x7 && countBits(linearMask) == 2) {
+        const int freeAxis = (~linearMask) & 0x7;
+        const int axis = freeAxis == 1 ? 0 : freeAxis == 2 ? 1 : 2;
+        const b3Quat axisRotation = rotationBetween(vec3(1.0f, 0.0f, 0.0f), axisVector(axis));
+        const ConstraintFrameInfo axisFrameA = constraintFrameInfo(localXA, localYA, localZA, mulQuat(rotationA, axisRotation));
+        const ConstraintFrameInfo axisFrameB = constraintFrameInfo(localXB, localYB, localZB, mulQuat(rotationB, axisRotation));
+        b3PrismaticJointDef def = b3DefaultPrismaticJointDef();
+        configureJointBase(
+            def.base,
+            bodyA,
+            bodyB,
+            constraintFrame(scene, idA, axisFrameA),
+            constraintFrame(scene, idB, axisFrameB),
+            true);
+        return storeConstraint(scene, b3CreatePrismaticJoint(scene->world, &def), ConstraintKind::GenericPrismatic, axis, idA, idB, axisFrameA, axisFrameB);
+    }
+
+    return 0;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setConstraintFrame(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong constraintHandle,
+    jint side,
+    jdouble localX,
+    jdouble localY,
+    jdouble localZ,
+    jdouble localQX,
+    jdouble localQY,
+    jdouble localQZ,
+    jdouble localQW) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    ConstraintInfo* info = scene == nullptr ? nullptr : findConstraint(scene, constraintHandle);
+    if (info == nullptr) {
+        return;
+    }
+    if (side != 0 && side != 1) {
+        return;
+    }
+
+    const int bodyId = side == 0 ? info->bodyIdA : info->bodyIdB;
+    ConstraintFrameInfo& storedFrame = side == 0 ? info->frameA : info->frameB;
+    storedFrame = constraintFrameInfo(
+        localX,
+        localY,
+        localZ,
+        box3dFrameRotation(*info, quat(static_cast<float>(localQX), static_cast<float>(localQY), static_cast<float>(localQZ), static_cast<float>(localQW))));
+    const b3Transform frame = constraintFrame(scene, bodyId, storedFrame);
+    if (side == 0) {
+        b3Joint_SetLocalFrameA(info->joint, frame);
+    } else if (side == 1) {
+        b3Joint_SetLocalFrameB(info->joint, frame);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setConstraintLimit(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong constraintHandle,
+    jint axis,
+    jdouble min,
+    jdouble max) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    ConstraintInfo* info = scene == nullptr ? nullptr : findConstraint(scene, constraintHandle);
+    if (info == nullptr) {
+        return;
+    }
+
+    if ((info->kind == ConstraintKind::Rotary || info->kind == ConstraintKind::GenericRevolute) && axis == info->primaryAxis) {
+        b3RevoluteJoint_EnableLimit(info->joint, true);
+        b3RevoluteJoint_SetLimits(info->joint, static_cast<float>(min), static_cast<float>(max));
+    } else if (info->kind == ConstraintKind::GenericPrismatic && axis == info->primaryAxis) {
+        b3PrismaticJoint_EnableLimit(info->joint, true);
+        b3PrismaticJoint_SetLimits(info->joint, static_cast<float>(min), static_cast<float>(max));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_lockConstraintAxes(
+    JNIEnv*,
+    jclass,
+    jlong,
+    jlong,
+    jint) {
+    // Box3D joint type cannot be changed in-place. Generic constraints are mapped
+    // at creation time for the masks Box3D can represent directly.
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setConstraintMotor(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong constraintHandle,
+    jint axis,
+    jdouble target,
+    jdouble stiffness,
+    jdouble damping,
+    jboolean hasMaxForce,
+    jdouble maxForce) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    ConstraintInfo* info = scene == nullptr ? nullptr : findConstraint(scene, constraintHandle);
+    if (info == nullptr) {
+        return;
+    }
+
+    const float hertz = std::max(0.0f, static_cast<float>(stiffness));
+    const float dampingRatio = std::max(0.0f, static_cast<float>(damping));
+    if ((info->kind == ConstraintKind::Rotary || info->kind == ConstraintKind::GenericRevolute) && axis == info->primaryAxis) {
+        b3RevoluteJoint_EnableSpring(info->joint, true);
+        b3RevoluteJoint_SetSpringHertz(info->joint, hertz);
+        b3RevoluteJoint_SetSpringDampingRatio(info->joint, dampingRatio);
+        b3RevoluteJoint_SetTargetAngle(info->joint, static_cast<float>(target));
+        if (hasMaxForce) {
+            b3RevoluteJoint_SetMaxMotorTorque(info->joint, static_cast<float>(maxForce));
+        }
+    } else if (info->kind == ConstraintKind::GenericPrismatic && axis == info->primaryAxis) {
+        b3PrismaticJoint_EnableSpring(info->joint, true);
+        b3PrismaticJoint_SetSpringHertz(info->joint, hertz);
+        b3PrismaticJoint_SetSpringDampingRatio(info->joint, dampingRatio);
+        b3PrismaticJoint_SetTargetTranslation(info->joint, static_cast<float>(target));
+        if (hasMaxForce) {
+            b3PrismaticJoint_SetMaxMotorForce(info->joint, static_cast<float>(maxForce));
+        }
+    } else if (info->kind == ConstraintKind::GenericSpherical && axis >= 3) {
+        const b3Vec3 localAxis = axisVector(axis - 3);
+        const float halfAngle = static_cast<float>(target) * 0.5f;
+        b3SphericalJoint_EnableSpring(info->joint, true);
+        b3SphericalJoint_SetSpringHertz(info->joint, hertz);
+        b3SphericalJoint_SetSpringDampingRatio(info->joint, dampingRatio);
+        b3SphericalJoint_SetTargetRotation(info->joint, quat(
+            localAxis.x * std::sin(halfAngle),
+            localAxis.y * std::sin(halfAngle),
+            localAxis.z * std::sin(halfAngle),
+            std::cos(halfAngle)));
+        if (hasMaxForce) {
+            b3SphericalJoint_SetMaxMotorTorque(info->joint, static_cast<float>(maxForce));
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setConstraintContactsEnabled(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong constraintHandle,
+    jboolean enabled) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    ConstraintInfo* info = scene == nullptr ? nullptr : findConstraint(scene, constraintHandle);
+    if (info != nullptr) {
+        b3Joint_SetCollideConnected(info->joint, enabled);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_getConstraintImpulses(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jlong constraintHandle,
+    jdoubleArray store) {
+    std::array<jdouble, 6> values{};
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    ConstraintInfo* info = scene == nullptr ? nullptr : findConstraint(scene, constraintHandle);
+    if (info != nullptr) {
+        const b3Vec3 force = b3Joint_GetConstraintForce(info->joint);
+        const b3Vec3 torque = b3Joint_GetConstraintTorque(info->joint);
+        values = {force.x, force.y, force.z, torque.x, torque.y, torque.z};
+    }
+
+    env->SetDoubleArrayRegion(store, 0, static_cast<jsize>(values.size()), values.data());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeConstraint(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong constraintHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    ConstraintInfo* info = scene == nullptr ? nullptr : findConstraint(scene, constraintHandle);
+    if (info == nullptr) {
+        return;
+    }
+
+    b3DestroyJoint(info->joint, true);
+    scene->constraints.erase(static_cast<uint64_t>(constraintHandle));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_isConstraintValid(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong constraintHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    return scene != nullptr && findConstraint(scene, constraintHandle) != nullptr;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_configFrequencyAndDamping(
     JNIEnv*,
     jclass,
@@ -1458,13 +2099,15 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     jlong sceneHandle,
     jint,
     jint pgsIterations,
-    jint stabilizationIterations) {
+    jint stabilizationIterations,
+    jint box3dInternalSubsteps) {
     Box3DScene* scene = sceneFromHandle(sceneHandle);
     if (scene == nullptr) {
         return;
     }
 
-    scene->subStepCount = std::max(1, static_cast<int>(pgsIterations + stabilizationIterations));
+    const int fallbackSubsteps = std::max(1, static_cast<int>(pgsIterations + stabilizationIterations));
+    scene->subStepCount = box3dInternalSubsteps > 0 ? static_cast<int>(box3dInternalSubsteps) : fallbackSubsteps;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_configMinIslandSize(

@@ -124,6 +124,9 @@
   "options.physics_steps": "Physics Steps",
   "options.physics_steps_template": "%s steps / second",
   "options.physics_steps.tooltip": "How many times the physics simulation is stepped in every second. Higher values will be significantly more performance intensive, but will have higher accuracy.",
+  "options.box3d_internal_substeps": "Box3D Internal Substeps",
+  "options.box3d_internal_substeps_template": "%s substeps",
+  "options.box3d_internal_substeps.tooltip": "How many internal Box3D solver substeps are run for each Sable physics step. Higher values improve tall-stack stability but can significantly increase server tick time.",
 
   "sub_level.toast.checkLog": "See log for more details",
   "sub_level.toast.loadFailure": "Failed to load sub-level at %s",

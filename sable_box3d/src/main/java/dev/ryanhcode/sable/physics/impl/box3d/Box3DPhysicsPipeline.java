@@ -3,12 +3,20 @@ package dev.ryanhcode.sable.physics.impl.box3d;
 import dev.ryanhcode.sable.Sable;
 import dev.ryanhcode.sable.api.physics.PhysicsPipeline;
 import dev.ryanhcode.sable.api.physics.PhysicsPipelineBody;
+import dev.ryanhcode.sable.api.physics.constraint.ConstraintJointAxis;
+import dev.ryanhcode.sable.api.physics.constraint.FixedConstraintConfiguration;
+import dev.ryanhcode.sable.api.physics.constraint.FreeConstraintConfiguration;
+import dev.ryanhcode.sable.api.physics.constraint.GenericConstraintConfiguration;
+import dev.ryanhcode.sable.api.physics.constraint.PhysicsConstraintConfiguration;
+import dev.ryanhcode.sable.api.physics.constraint.PhysicsConstraintHandle;
+import dev.ryanhcode.sable.api.physics.constraint.RotaryConstraintConfiguration;
 import dev.ryanhcode.sable.api.physics.mass.MassTracker;
 import dev.ryanhcode.sable.api.physics.object.box.BoxHandle;
 import dev.ryanhcode.sable.api.physics.object.box.BoxPhysicsObject;
 import dev.ryanhcode.sable.api.physics.object.rope.RopeHandle;
 import dev.ryanhcode.sable.api.physics.object.rope.RopePhysicsObject;
 import dev.ryanhcode.sable.api.sublevel.KinematicContraption;
+import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.companion.math.BoundingBox3i;
 import dev.ryanhcode.sable.companion.math.BoundingBox3ic;
@@ -428,16 +436,129 @@ public class Box3DPhysicsPipeline implements PhysicsPipeline {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    @Override
+    @Nullable
+    public <T extends PhysicsConstraintHandle> T addConstraint(@Nullable final PhysicsPipelineBody bodyA, @Nullable final PhysicsPipelineBody bodyB, @NotNull final PhysicsConstraintConfiguration<T> configuration) {
+        if (bodyA == null && bodyB == null) {
+            throw new IllegalArgumentException("Cannot add a constraint between the static world and static world");
+        }
+
+        if (bodyA == bodyB) {
+            throw new IllegalArgumentException("Cannot add a constraint between a body and itself");
+        }
+
+        try {
+            configuration.validate(ServerSubLevelContainer.getContainer(this.level), bodyA, bodyB);
+        } catch (final Exception e) {
+            throw new IllegalArgumentException("Constraint validation failed", e);
+        }
+
+        final int idA = bodyA == null ? -1 : Box3DNative.getID(bodyA);
+        final int idB = bodyB == null ? -1 : Box3DNative.getID(bodyB);
+        final PhysicsConstraintHandle constraint = switch (configuration) {
+            case final RotaryConstraintConfiguration config -> {
+                final long handle = Box3DNative.addRotaryConstraint(
+                    this.scene.handle(),
+                    idA,
+                    idB,
+                    config.pos1().x(),
+                    config.pos1().y(),
+                    config.pos1().z(),
+                    config.pos2().x(),
+                    config.pos2().y(),
+                    config.pos2().z(),
+                    config.normal1().x(),
+                    config.normal1().y(),
+                    config.normal1().z(),
+                    config.normal2().x(),
+                    config.normal2().y(),
+                    config.normal2().z());
+                yield handle == 0L ? null : new Box3DRotaryConstraintHandle(this.scene.handle(), handle);
+            }
+            case final FixedConstraintConfiguration config -> {
+                final long handle = Box3DNative.addFixedConstraint(
+                    this.scene.handle(),
+                    idA,
+                    idB,
+                    config.pos1().x(),
+                    config.pos1().y(),
+                    config.pos1().z(),
+                    config.pos2().x(),
+                    config.pos2().y(),
+                    config.pos2().z(),
+                    config.orientation().x(),
+                    config.orientation().y(),
+                    config.orientation().z(),
+                    config.orientation().w());
+                yield handle == 0L ? null : new Box3DFixedConstraintHandle(this.scene.handle(), handle);
+            }
+            case final FreeConstraintConfiguration config -> {
+                final long handle = Box3DNative.addFreeConstraint(
+                    this.scene.handle(),
+                    idA,
+                    idB,
+                    config.pos1().x(),
+                    config.pos1().y(),
+                    config.pos1().z(),
+                    config.pos2().x(),
+                    config.pos2().y(),
+                    config.pos2().z(),
+                    config.orientation().x(),
+                    config.orientation().y(),
+                    config.orientation().z(),
+                    config.orientation().w());
+                yield handle == 0L ? null : new Box3DFreeConstraintHandle(this.scene.handle(), handle);
+            }
+            case final GenericConstraintConfiguration config -> {
+                final long handle = Box3DNative.addGenericConstraint(
+                    this.scene.handle(),
+                    idA,
+                    idB,
+                    config.pos1().x(),
+                    config.pos1().y(),
+                    config.pos1().z(),
+                    config.orientation1().x(),
+                    config.orientation1().y(),
+                    config.orientation1().z(),
+                    config.orientation1().w(),
+                    config.pos2().x(),
+                    config.pos2().y(),
+                    config.pos2().z(),
+                    config.orientation2().x(),
+                    config.orientation2().y(),
+                    config.orientation2().z(),
+                    config.orientation2().w(),
+                    lockedAxesMask(config));
+                yield handle == 0L ? null : new Box3DGenericConstraintHandle(this.scene.handle(), handle);
+            }
+        };
+
+        if (constraint == null || !constraint.isValid()) {
+            return null;
+        }
+
+        return (T) constraint;
+    }
+
     @Override
     public void updateConfigFrom(final PhysicsConfigData data) {
         Box3DNative.configFrequencyAndDamping(this.scene.handle(), data.contactSpringFrequency, data.contactSpringDampingRatio);
-        Box3DNative.configSolverIterations(this.scene.handle(), data.solverIterations, data.pgsIterations, data.stabilizationIterations);
+        Box3DNative.configSolverIterations(this.scene.handle(), data.solverIterations, data.pgsIterations, data.stabilizationIterations, data.box3dInternalSubsteps);
         Box3DNative.configMinIslandSize(this.scene.handle(), data.minDynamicBodiesPerIsland);
     }
 
     @Override
     public int getNextRuntimeID() {
         return Box3DNative.nextBodyID();
+    }
+
+    private static int lockedAxesMask(final GenericConstraintConfiguration config) {
+        int mask = 0;
+        for (final ConstraintJointAxis axis : config.lockedAxes()) {
+            mask |= 1 << axis.ordinal();
+        }
+        return mask;
     }
 
     private void assertBodyValid(final PhysicsPipelineBody body) {

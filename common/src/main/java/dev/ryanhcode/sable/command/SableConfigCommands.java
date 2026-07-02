@@ -91,6 +91,16 @@ public class SableConfigCommands {
                                     return 0;
                                 }))
                 )
+                .then(Commands.literal("box3d_internal_substeps")
+                        .then(Commands.argument("substeps", IntegerArgumentType.integer(1, 50))
+                                .executes(ctx -> {
+                                    final SubLevelPhysicsSystem physicsSystem = SubLevelContainer.getContainer(ctx.getSource().getLevel()).physicsSystem();
+                                    final PhysicsConfigData config = physicsSystem.getConfig();
+                                    config.box3dInternalSubsteps = IntegerArgumentType.getInteger(ctx, "substeps");
+                                    physicsSystem.onConfigUpdated();
+                                    return 0;
+                                }))
+                )
         );
 
     }

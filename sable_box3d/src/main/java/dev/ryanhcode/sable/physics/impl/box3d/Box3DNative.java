@@ -228,9 +228,102 @@ public final class Box3DNative {
 
     static native void addKinematicContraptionChunkSection(long sceneHandle, int id, int x, int y, int z, int[] data);
 
+    static native long addRotaryConstraint(
+            long sceneHandle,
+            int idA,
+            int idB,
+            double localXA,
+            double localYA,
+            double localZA,
+            double localXB,
+            double localYB,
+            double localZB,
+            double axisXA,
+            double axisYA,
+            double axisZA,
+            double axisXB,
+            double axisYB,
+            double axisZB);
+
+    static native long addFixedConstraint(
+            long sceneHandle,
+            int idA,
+            int idB,
+            double localXA,
+            double localYA,
+            double localZA,
+            double localXB,
+            double localYB,
+            double localZB,
+            double localQX,
+            double localQY,
+            double localQZ,
+            double localQW);
+
+    static native long addFreeConstraint(
+            long sceneHandle,
+            int idA,
+            int idB,
+            double localXA,
+            double localYA,
+            double localZA,
+            double localXB,
+            double localYB,
+            double localZB,
+            double localQX,
+            double localQY,
+            double localQZ,
+            double localQW);
+
+    static native long addGenericConstraint(
+            long sceneHandle,
+            int idA,
+            int idB,
+            double localXA,
+            double localYA,
+            double localZA,
+            double localQXA,
+            double localQYA,
+            double localQZA,
+            double localQWA,
+            double localXB,
+            double localYB,
+            double localZB,
+            double localQXB,
+            double localQYB,
+            double localQZB,
+            double localQWB,
+            int lockedAxesMask);
+
+    static native void setConstraintFrame(
+            long sceneHandle,
+            long constraintHandle,
+            int side,
+            double localX,
+            double localY,
+            double localZ,
+            double localQX,
+            double localQY,
+            double localQZ,
+            double localQW);
+
+    static native void setConstraintLimit(long sceneHandle, long constraintHandle, int axis, double min, double max);
+
+    static native void lockConstraintAxes(long sceneHandle, long constraintHandle, int lockedAxesMask);
+
+    static native void setConstraintMotor(long sceneHandle, long constraintHandle, int axis, double target, double stiffness, double damping, boolean hasMaxForce, double maxForce);
+
+    static native void setConstraintContactsEnabled(long sceneHandle, long constraintHandle, boolean enabled);
+
+    static native void getConstraintImpulses(long sceneHandle, long constraintHandle, double[] store);
+
+    static native void removeConstraint(long sceneHandle, long constraintHandle);
+
+    static native boolean isConstraintValid(long sceneHandle, long constraintHandle);
+
     static native void configFrequencyAndDamping(long sceneHandle, double contactNaturalFrequency, double contactDampingRatio);
 
-    static native void configSolverIterations(long sceneHandle, int solverIterations, int pgsIterations, int stabilizationIterations);
+    static native void configSolverIterations(long sceneHandle, int solverIterations, int pgsIterations, int stabilizationIterations, int box3dInternalSubsteps);
 
     static native void configMinIslandSize(long sceneHandle, int islandSize);
 
