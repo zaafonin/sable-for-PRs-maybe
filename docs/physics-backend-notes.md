@@ -26,6 +26,19 @@ engine local center of mass = zero
 
 Rapier follows that convention. The first Box3D bridge did not fully follow it.
 
+## Backend selection
+
+New server physics pipelines use this precedence:
+
+1. JVM property `-Dsable.physics.backend=<id>`
+2. environment variable `SABLE_PHYSICS_BACKEND=<id>`
+3. server config `physics_backend=<id>`
+4. `auto`, which chooses the highest-priority available provider
+
+Normal server config choices are `AUTO`, `RAPIER`, and `BOX3D`. The enum is read case-insensitively, so existing lowercase values such as `box3d` are accepted. The server config default is `AUTO`. Changing this config affects newly-created server physics pipelines; restart the world/server when switching between real backends.
+
+There is also a `static` provider in code. It is a no-op development/fallback backend that keeps sublevels fixed and does not simulate forces or collisions. It is intentionally not exposed in the in-game backend setting, but it can still be requested with the JVM property or environment variable if needed.
+
 ## Rapier bridge
 
 Relevant files:

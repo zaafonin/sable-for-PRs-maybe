@@ -1,5 +1,6 @@
 package dev.ryanhcode.sable.api.physics;
 
+import dev.ryanhcode.sable.SableServerConfig;
 import net.minecraft.server.level.ServerLevel;
 import org.jetbrains.annotations.Contract;
 import org.jetbrains.annotations.NotNull;
@@ -19,6 +20,7 @@ public interface PhysicsPipelineProvider {
 
     String BACKEND_PROPERTY = "sable.physics.backend";
     String BACKEND_ENVIRONMENT_VARIABLE = "SABLE_PHYSICS_BACKEND";
+    String BACKEND_AUTO = "auto";
 
     /**
      * @since 1.0.0
@@ -32,9 +34,22 @@ public interface PhysicsPipelineProvider {
     }
 
     /**
-     * The physics pipeline provider instance.
+     * Compatibility entry point for code that still expects a singleton provider.
+     * Selection is intentionally delegated so server config can be read when a
+     * pipeline is created instead of when this interface is first initialized.
      */
-    PhysicsPipelineProvider INSTANCE = loadProvider();
+    @Deprecated(forRemoval = true)
+    PhysicsPipelineProvider INSTANCE = new PhysicsPipelineProvider() {
+        @Override
+        public @NotNull String id() {
+            return PhysicsPipelineProvider.select().id();
+        }
+
+        @Override
+        public @NotNull PhysicsPipeline createPipeline(@NotNull final ServerLevel level) {
+            return PhysicsPipelineProvider.select().createPipeline(level);
+        }
+    };
 
     /**
      * Stable identifier used by {@value BACKEND_PROPERTY} and {@value BACKEND_ENVIRONMENT_VARIABLE}.
@@ -58,6 +73,10 @@ public interface PhysicsPipelineProvider {
     @NotNull
     @Contract(value = "_ -> new", pure = true)
     PhysicsPipeline createPipeline(@NotNull final ServerLevel level);
+
+    static @NotNull PhysicsPipelineProvider select() {
+        return loadProvider();
+    }
 
     private static @NotNull PhysicsPipelineProvider loadProvider() {
         List<ServiceLoader.Provider<PhysicsPipelineProvider>> providers = ServiceLoader.load(PhysicsPipelineProvider.class)
@@ -92,7 +111,16 @@ public interface PhysicsPipelineProvider {
         if (requested == null || requested.isBlank()) {
             requested = System.getenv(BACKEND_ENVIRONMENT_VARIABLE);
         }
-        return requested != null ? requested.trim() : "";
+        if (requested == null || requested.isBlank()) {
+            final SableServerConfig.PhysicsBackend configuredBackend = SableServerConfig.PHYSICS_BACKEND.get();
+            requested = configuredBackend != null ? configuredBackend.id() : null;
+        }
+        if (requested == null) {
+            return "";
+        }
+
+        requested = requested.trim();
+        return normalize(requested).equals(BACKEND_AUTO) ? "" : requested;
     }
 
     private static @NotNull String availableBackends(@NotNull final List<ServiceLoader.Provider<PhysicsPipelineProvider>> providers) {

@@ -80,6 +80,10 @@ public class SubLevelPhysicsSystem implements SubLevelObserver {
      */
     private final PhysicsPipeline pipeline;
     /**
+     * The provider used to create the current physics pipeline.
+     */
+    private final PhysicsPipelineProvider pipelineProvider;
+    /**
      * The level that this system is running on.
      */
     private final ServerLevel level;
@@ -124,8 +128,9 @@ public class SubLevelPhysicsSystem implements SubLevelObserver {
     public SubLevelPhysicsSystem(final ServerLevel level) {
         this.level = level;
 
-        Sable.LOGGER.info("Creating physics pipeline for {} using {}", level.dimension(), PhysicsPipelineProvider.INSTANCE.getClass().getSimpleName());
-        this.pipeline = PhysicsPipelineProvider.INSTANCE.createPipeline(level);
+        this.pipelineProvider = PhysicsPipelineProvider.select();
+        Sable.LOGGER.info("Creating physics pipeline for {} using {} ({})", level.dimension(), this.pipelineProvider.id(), this.pipelineProvider.getClass().getSimpleName());
+        this.pipeline = this.pipelineProvider.createPipeline(level);
     }
 
     /**
@@ -433,6 +438,10 @@ public class SubLevelPhysicsSystem implements SubLevelObserver {
      */
     public PhysicsPipeline getPipeline() {
         return this.pipeline;
+    }
+
+    public PhysicsPipelineProvider getPipelineProvider() {
+        return this.pipelineProvider;
     }
 
     /**

@@ -13,6 +13,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.neoforged.neoforge.common.ModConfigSpec;
 
+import java.util.List;
+
 public class SubLevelSettingsScreen extends OptionsSubScreen {
     public static final Component TITLE = Component.translatable("options.sable_menu");
 
@@ -23,6 +25,18 @@ public class SubLevelSettingsScreen extends OptionsSubScreen {
     @Override
     protected void addOptions() {
         final IntegratedServer singleplayerServer = this.minecraft.getSingleplayerServer();
+
+        this.list.addBig(new OptionInstance<>(
+                "options.physics_backend",
+                OptionInstance.cachedConstantTooltip(Component.translatable("options.physics_backend.tooltip")),
+                OptionInstance.forOptionEnum(),
+                new OptionInstance.Enum<>(List.of(SableServerConfig.PhysicsBackend.values()), SableServerConfig.PhysicsBackend.CODEC),
+                SableServerConfig.PHYSICS_BACKEND.get(),
+                backend -> {
+                    SableServerConfig.PHYSICS_BACKEND.set(backend);
+                    SableServerConfig.SPEC.save();
+                }
+        ));
 
         final ModConfigSpec.Range<?> range = SableServerConfig.SUB_LEVEL_SUBSTEPS_PER_TICK.getSpec().getRange();
         this.list.addBig(new OptionInstance<>(

@@ -95,8 +95,12 @@ struct ConstraintInfo {
     int primaryAxis = 0;
     int bodyIdA = -1;
     int bodyIdB = -1;
+    ConstraintFrameInfo baseFrameA;
+    ConstraintFrameInfo baseFrameB;
     ConstraintFrameInfo frameA;
     ConstraintFrameInfo frameB;
+    b3Vec3 linearMotorTarget = b3Vec3{0.0f, 0.0f, 0.0f};
+    b3Vec3 angularMotorTarget = b3Vec3{0.0f, 0.0f, 0.0f};
 };
 
 struct Box3DScene {
@@ -270,6 +274,98 @@ b3Vec3 axisVector(int axis) {
     }
 }
 
+b3Vec3 addVec3(b3Vec3 a, b3Vec3 b) {
+    return vec3(a.x + b.x, a.y + b.y, a.z + b.z);
+}
+
+b3Vec3 scaleVec3(b3Vec3 value, float scale) {
+    return vec3(value.x * scale, value.y * scale, value.z * scale);
+}
+
+b3Vec3 crossVec3(b3Vec3 a, b3Vec3 b) {
+    return vec3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x);
+}
+
+float dotVec3(b3Vec3 a, b3Vec3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+b3Vec3 rotateVec3(b3Quat rotation, b3Vec3 value) {
+    const b3Vec3 u = rotation.v;
+    const float s = rotation.s;
+    return addVec3(
+        addVec3(scaleVec3(u, 2.0f * dotVec3(u, value)), scaleVec3(value, s * s - dotVec3(u, u))),
+        scaleVec3(crossVec3(u, value), 2.0f * s));
+}
+
+b3Quat axisAngleQuat(b3Vec3 axis, float angle) {
+    if (std::abs(angle) <= 1.0e-6f) {
+        return quat(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+
+    axis = normalizeOr(axis, vec3(1.0f, 0.0f, 0.0f));
+    const float halfAngle = angle * 0.5f;
+    const float sinHalfAngle = std::sin(halfAngle);
+    return quat(axis.x * sinHalfAngle, axis.y * sinHalfAngle, axis.z * sinHalfAngle, std::cos(halfAngle));
+}
+
+b3Quat angularTargetQuat(b3Vec3 target) {
+    b3Quat rotation = quat(0.0f, 0.0f, 0.0f, 1.0f);
+    rotation = mulQuat(rotation, axisAngleQuat(axisVector(0), target.x));
+    rotation = mulQuat(rotation, axisAngleQuat(axisVector(1), target.y));
+    rotation = mulQuat(rotation, axisAngleQuat(axisVector(2), target.z));
+    return rotation;
+}
+
+float& vectorComponent(b3Vec3& value, int axis) {
+    switch (axis) {
+        case 0:
+            return value.x;
+        case 1:
+            return value.y;
+        default:
+            return value.z;
+    }
+}
+
+bool isMotorJointConstraint(const ConstraintInfo& info) {
+    return info.kind == ConstraintKind::Free || info.kind == ConstraintKind::GenericMotor;
+}
+
+ConstraintFrameInfo applyMotorTargetToFrame(const ConstraintFrameInfo& baseFrame, b3Vec3 linearTarget, b3Vec3 angularTarget) {
+    ConstraintFrameInfo frame = baseFrame;
+    const b3Vec3 rotatedLinearTarget = rotateVec3(baseFrame.rotation, linearTarget);
+    frame.position.x += rotatedLinearTarget.x;
+    frame.position.y += rotatedLinearTarget.y;
+    frame.position.z += rotatedLinearTarget.z;
+    frame.rotation = mulQuat(baseFrame.rotation, angularTargetQuat(angularTarget));
+    return frame;
+}
+
+void updateMotorTargetFrames(ConstraintInfo& info) {
+    info.frameA = info.baseFrameA;
+    info.frameB = info.baseFrameB;
+
+    if (isMotorJointConstraint(info)) {
+        info.frameA = applyMotorTargetToFrame(info.baseFrameA, info.linearMotorTarget, info.angularMotorTarget);
+    }
+}
+
+float unboundedMotorLimit() {
+    return 1.0e12f;
+}
+
+float motorLimit(jboolean hasMaxForce, jdouble maxForce) {
+    if (hasMaxForce != 0) {
+        return std::max(0.0f, static_cast<float>(maxForce));
+    }
+
+    return unboundedMotorLimit();
+}
+
 b3Quat box3dFrameRotation(const ConstraintInfo& info, b3Quat publicRotation) {
     if (info.kind == ConstraintKind::GenericRevolute && info.primaryAxis >= 3) {
         const int axis = info.primaryAxis - 3;
@@ -323,7 +419,16 @@ jlong storeConstraint(Box3DScene* scene, b3JointId joint, ConstraintKind kind, i
     }
 
     const uint64_t key = jointKey(joint);
-    scene->constraints[key] = ConstraintInfo{joint, kind, primaryAxis, bodyIdA, bodyIdB, frameA, frameB};
+    ConstraintInfo info{};
+    info.joint = joint;
+    info.kind = kind;
+    info.primaryAxis = primaryAxis;
+    info.bodyIdA = bodyIdA;
+    info.bodyIdB = bodyIdB;
+    info.baseFrameA = frameA;
+    info.baseFrameB = frameB;
+    updateMotorTargetFrames(info);
+    scene->constraints[key] = info;
     return static_cast<jlong>(key);
 }
 
@@ -1922,19 +2027,14 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         return;
     }
 
-    const int bodyId = side == 0 ? info->bodyIdA : info->bodyIdB;
-    ConstraintFrameInfo& storedFrame = side == 0 ? info->frameA : info->frameB;
+    ConstraintFrameInfo& storedFrame = side == 0 ? info->baseFrameA : info->baseFrameB;
     storedFrame = constraintFrameInfo(
         localX,
         localY,
         localZ,
         box3dFrameRotation(*info, quat(static_cast<float>(localQX), static_cast<float>(localQY), static_cast<float>(localQZ), static_cast<float>(localQW))));
-    const b3Transform frame = constraintFrame(scene, bodyId, storedFrame);
-    if (side == 0) {
-        b3Joint_SetLocalFrameA(info->joint, frame);
-    } else if (side == 1) {
-        b3Joint_SetLocalFrameB(info->joint, frame);
-    }
+    updateMotorTargetFrames(*info);
+    refreshConstraint(scene, *info);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setConstraintLimit(
@@ -1989,7 +2089,27 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
 
     const float hertz = std::max(0.0f, static_cast<float>(stiffness));
     const float dampingRatio = std::max(0.0f, static_cast<float>(damping));
-    if ((info->kind == ConstraintKind::Rotary || info->kind == ConstraintKind::GenericRevolute) && axis == info->primaryAxis) {
+    if (isMotorJointConstraint(*info) && axis >= 0 && axis < 6) {
+        const float maxMotorForce = motorLimit(hasMaxForce, maxForce);
+        if (axis < 3) {
+            vectorComponent(info->linearMotorTarget, axis) = static_cast<float>(target);
+            b3MotorJoint_SetLinearHertz(info->joint, hertz);
+            b3MotorJoint_SetLinearDampingRatio(info->joint, dampingRatio);
+            b3MotorJoint_SetMaxSpringForce(info->joint, hertz > 0.0f ? maxMotorForce : 0.0f);
+            b3MotorJoint_SetLinearVelocity(info->joint, vec3(0.0f, 0.0f, 0.0f));
+            b3MotorJoint_SetMaxVelocityForce(info->joint, hertz <= 0.0f && dampingRatio > 0.0f ? maxMotorForce : 0.0f);
+        } else {
+            vectorComponent(info->angularMotorTarget, axis - 3) = static_cast<float>(target);
+            b3MotorJoint_SetAngularHertz(info->joint, hertz);
+            b3MotorJoint_SetAngularDampingRatio(info->joint, dampingRatio);
+            b3MotorJoint_SetMaxSpringTorque(info->joint, hertz > 0.0f ? maxMotorForce : 0.0f);
+            b3MotorJoint_SetAngularVelocity(info->joint, vec3(0.0f, 0.0f, 0.0f));
+            b3MotorJoint_SetMaxVelocityTorque(info->joint, hertz <= 0.0f && dampingRatio > 0.0f ? maxMotorForce : 0.0f);
+        }
+
+        updateMotorTargetFrames(*info);
+        refreshConstraint(scene, *info);
+    } else if ((info->kind == ConstraintKind::Rotary || info->kind == ConstraintKind::GenericRevolute) && axis == info->primaryAxis) {
         b3RevoluteJoint_EnableSpring(info->joint, true);
         b3RevoluteJoint_SetSpringHertz(info->joint, hertz);
         b3RevoluteJoint_SetSpringDampingRatio(info->joint, dampingRatio);

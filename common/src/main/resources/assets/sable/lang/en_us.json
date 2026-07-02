@@ -121,6 +121,11 @@
   "attribute.name.player.sub_level_punch_cooldown": "Push Cooldown",
 
   "options.sable_menu": "Sub-Level Settings...  ",
+  "options.physics_backend": "Physics Backend",
+  "options.physics_backend.auto": "Auto",
+  "options.physics_backend.rapier": "Rapier",
+  "options.physics_backend.box3d": "Box3D",
+  "options.physics_backend.tooltip": "Selects the physics backend for this world. Restart the world or server to apply. JVM property and environment variable overrides still take precedence.",
   "options.physics_steps": "Physics Steps",
   "options.physics_steps_template": "%s steps / second",
   "options.physics_steps.tooltip": "How many times the physics simulation is stepped in every second. Higher values will be significantly more performance intensive, but will have higher accuracy.",
