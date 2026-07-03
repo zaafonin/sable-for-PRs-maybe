@@ -158,15 +158,32 @@ These are now fixed in `sable_box3d/src/main/native/sable_box3d_jni.cpp` and the
 
 There is an important Rapier-vs-Box3D ownership difference here. Rapier's native bridge stores uploaded plot chunks in `main_level_chunks` even when Java passes `id=-1`; later the custom `LevelCollider` can build/query a sublevel octree from those shared chunks. The Box3D bridge has no virtual collider layer, so it must create real shapes on the body. For Box3D, every plot-owned chunk section upload is now resolved to the owning `ServerSubLevel` id and attached to that body, even when the upload came from the normal ticket path.
 
-Remaining intentional gaps:
+## Rapier parity checklist
 
-- no ropes
-- no buoyancy
-- no Java block collision callbacks in solver contact handling
-- no Rapier-equivalent face/edge seam filtering
-- no contact tangent velocity/fake velocity hook equivalent
-- collision effects use Box3D hit approach speed, not Rapier's contact force magnitude
-- kinematic contraption mounting is not equivalent to Rapier's parent-body collider attachment
+Implemented in the Box3D backend:
+
+- dynamic sublevel bodies, boxes, ropes, and the common Sable constraint shapes
+- global terrain and body-owned chunk uploads with local Box3D hull coordinates
+- greedy full-block merging and interior-block omission for lower contact noise
+- callback-capable blocks are not greedy-merged, preserving the exact block coordinate passed to Java callbacks
+- collision effect reporting through `clearCollisions()`
+- terrain block collision callbacks through Box3D pre-solve; `removeCollision` is honored by disabling the contact for that step
+
+Partial or intentionally approximate:
+
+- collision effects use Box3D hit approach speed, not Rapier's total contact force magnitude
+- Box3D material friction/restitution are baked onto shapes; Rapier multiplies and overrides these per solver contact in `SablePhysicsHooks`
+- terrain callback tangent velocity is currently ignored because Box3D's public pre-solve callback only returns a boolean
+- kinematic contraptions upload kinematic body velocity, but Rapier also injects fake contact velocity through its solver hook
+
+Still missing:
+
+- buoyancy and fluid drag/lift from `rapier/src/buoyancy.rs`
+- Rapier-equivalent face/edge seam filtering in `SableDispatcher::is_interior_collision()`
+- exact per-contact tangent velocity support for conveyors/custom callbacks/fake velocities
+- exact Rapier contact force event parity for impact thresholds
+- kinematic contraption mounting equivalent to Rapier's parent-body collider attachment
+- generic constraint lock masks that cannot be represented by one Box3D typed joint
 
 ## Box3D constraints
 
@@ -183,6 +200,27 @@ Box3D has typed joints instead of a public generic 6-DOF joint, so the bridge ma
 - generic all angular locked with one linear axis free -> `b3PrismaticJoint`
 
 The Box3D bridge stores the original Sable-space frames and refreshes Box3D local frames before each physics step, matching Rapier's center-of-mass-relative anchor update. Limits and motors are forwarded for represented hinge/slider/spherical axes. Other generic lock masks currently return no handle because Box3D cannot express them directly without composing several joints and carefully coordinating limits/motors. `getJointImpulses()` returns Box3D's current constraint force/torque values, not Rapier's stored impulse vector.
+
+Rapier's default joint motors use `MotorModel::AccelerationBased`, so Sable/Simulated motor stiffness and damping values are acceleration gains, not force-space spring constants. The Box3D bridge maps those gains to Box3D hertz/damping-ratio springs with `omega = sqrt(stiffness)` and `dampingRatio = damping / (2 * omega)`. This keeps motor response independent of sublevel mass. Mapping through effective body mass makes large structures feel loose, which is especially visible with the Creative Physics Staff.
+
+For `FreeConstraint` and generic motor joints, damping-only motors are intentionally capped by the requested damping value when Sable did not pass an explicit max force. Mapping them to an unbounded Box3D velocity motor makes a Rapier-style mild damper behave like a hard zero-relative-velocity constraint, which pins rope-attached bodies near their original connection pose.
+
+## Box3D ropes
+
+Rapier ropes are implemented as point rigid bodies connected by joints, not as a special rope primitive. Each point is a dynamic cuboid collider with locked rotations, mass `0.35`, friction `0.15`, and universal drag. Adjacent points are linked by a max-length rope joint plus a zero-velocity damping joint. The first segment length is mutable so Create: Simulated can use it as a winch extension. Start/end attachments are extra zero-length joints to either a sublevel body or the static world, with the anchor frame refreshed every tick from the stored Sable-space location minus the attached body's center of mass.
+
+The Box3D backend follows the same ownership model, but uses Box3D's joint semantics directly:
+
+- rope points are independent dynamic Box3D bodies with cuboid collision shapes
+- rope point shapes use a Rapier-equivalent filter: they collide with level/sublevel shapes, but not with other rope points
+- adjacent points use spring-enabled `b3DistanceJoint`s with zero spring hertz and a `[linearSlop, length]` limit, which makes them one-sided max-length constraints instead of rest-length springs
+- adjacent points get an explicit equal-and-opposite viscous damping force before each Box3D step; Rapier's pinned fork uses acceleration-based motor damping, so the Box3D coefficient is derived from `0.5 * ropePointMass(0.35) * dampingStrength(18) = 3.15` instead of treating `18` as a motor force limit
+- endpoint attachments use fixed distance joints to the sublevel/world anchor and are refreshed before every `b3World_Step()`
+- `addPoint()`, `removeFirstPoint()`, and `setFirstSegmentLength()` keep the same first-segment semantics as Rapier
+
+One unavoidable engine difference is that Box3D distance joints clamp zero length to `B3_LINEAR_SLOP`, so endpoint attachments and minimum rope segment length are not mathematically zero. This should be stable, but it is not byte-for-byte equivalent to Rapier's `RopeJointBuilder::new(0.0)`.
+
+Do not use a Box3D distance spring to mimic Rapier's rope segment motor. Box3D's distance spring pulls every segment toward its rest length, so slack ropes become stiff rod chains. Do not use a Box3D velocity motor as segment damping either; Box3D's motor limit is a force cap in a bilateral velocity constraint, while Rapier's default motor model is acceleration-based damping. Segment-to-segment damping should stay as direct relative-velocity force damping so it dissipates motion without adding another positional constraint.
 
 ## Likely causes of the observed behavior
 
@@ -223,9 +261,11 @@ For runtime testing:
 /sable config box3d_internal_substeps 6
 /sable config box3d_internal_substeps 8
 /sable config contact_spring_damping_ratio 10
+/sable config contact_correction_speed 20
+/sable config contact_correction_speed 40
 ```
 
-For persistent configuration, set `box3d_internal_substeps` in Sable's server config. Lowering `contact_spring_natural_frequency` reduces aggressiveness but increases visible clipping. Increasing Sable's own `/sable config substeps` also helps, but it reruns the Java-side physics tick work more often; increasing Box3D internal substeps is the cheaper first lever.
+For persistent configuration, set `box3d_internal_substeps` in Sable's server config. Lowering `contact_spring_natural_frequency` reduces aggressiveness but increases visible clipping. Increasing `contact_correction_speed` lets Box3D resolve overlap faster under sustained pushes, at the cost of more energetic correction. The Box3D default is `40`, `20` is conservative, and values above roughly `60-80` should be treated as stress-test values because they can introduce visible popping, jitter, and solver energy. Increasing Sable's own `/sable config substeps` also helps, but it reruns the Java-side physics tick work more often; increasing Box3D internal substeps is the cheaper first lever.
 
 ### Slow simulation
 
@@ -268,9 +308,9 @@ The native side is different. Rapier stores the packed states in `main_level_chu
    - greedy mesh exposed surfaces per dirty chunk,
    - group by material/callback needs,
    - rebuild only dirty chunk sections.
-8. Add Box3D contact filtering/pre-solve callbacks for Sable-specific seam filtering and special block behavior.
-9. Implement fake velocity/material callback equivalents before judging kinematic contraption behavior.
-10. Implement constraints/ropes only after terrain and sublevel contact quality are stable.
+8. Extend Box3D contact filtering for Sable-specific face/edge seam suppression. Terrain block callback removal is already handled through pre-solve.
+9. Implement fake velocity/tangent velocity callback equivalents before judging kinematic contraption behavior.
+10. Tune rope segment spring/damping values against Create: Simulated winches and staff interactions after gameplay testing.
 
 ## Bottom line
 

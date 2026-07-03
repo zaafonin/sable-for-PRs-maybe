@@ -31,6 +31,7 @@ struct VoxelCollider {
     float restitution = 0.0f;
     bool isFluid = false;
     jobject contactEvents = nullptr;
+    jmethodID contactMethod = nullptr;
 };
 
 struct ShapeUserData {
@@ -38,6 +39,7 @@ struct ShapeUserData {
     int blockX = 0;
     int blockY = 0;
     int blockZ = 0;
+    int colliderIndex = -1;
     int voxelState = 0;
 };
 
@@ -72,6 +74,11 @@ struct ConstraintFrameInfo {
     b3Quat rotation = b3Quat{b3Vec3{0.0f, 0.0f, 0.0f}, 1.0f};
 };
 
+struct MotorSpringSettings {
+    float hertz = 0.0f;
+    float dampingRatio = 0.0f;
+};
+
 struct BodyInfo {
     b3BodyId body = b3_nullBodyId;
     LocalOrigin centerOfMass;
@@ -103,24 +110,56 @@ struct ConstraintInfo {
     b3Vec3 angularMotorTarget = b3Vec3{0.0f, 0.0f, 0.0f};
 };
 
+struct RopeSegmentInfo {
+    b3JointId distanceJoint = b3_nullJointId;
+    b3BodyId bodyA = b3_nullBodyId;
+    b3BodyId bodyB = b3_nullBodyId;
+};
+
+struct RopeAttachmentInfo {
+    b3JointId joint = b3_nullJointId;
+    int bodyId = -1;
+    ConstraintFrameInfo frame;
+};
+
+struct RopeInfo {
+    std::vector<b3BodyId> points;
+    std::vector<RopeSegmentInfo> segments;
+    double pointRadius = 0.125;
+    double firstSegmentLength = 1.0;
+    bool hasStartAttachment = false;
+    bool hasEndAttachment = false;
+    RopeAttachmentInfo startAttachment;
+    RopeAttachmentInfo endAttachment;
+};
+
 struct Box3DScene {
     b3WorldId world = b3_nullWorldId;
     b3BodyId groundBody = b3_nullBodyId;
     float universalDrag = 0.0f;
     float contactHertz = 30.0f;
     float contactDampingRatio = 5.0f;
-    float contactSpeed = 3.0f;
+    float contactSpeed = 40.0f;
     int subStepCount = 6;
     std::unordered_map<int, BodyInfo> bodies;
     std::unordered_map<int64_t, ChunkShapes> globalChunks;
     std::unordered_map<uint64_t, ConstraintInfo> constraints;
+    std::unordered_map<uint64_t, RopeInfo> ropes;
     std::vector<DirtyChunk> dirtyChunks;
     std::vector<double> collisions;
+    uint64_t nextRopeId = 1;
 };
 
 std::mutex gColliderMutex;
 std::vector<VoxelCollider> gVoxelColliders;
 JavaVM* gJvm = nullptr;
+
+constexpr uint64_t LEVEL_COLLISION_CATEGORY = 1;
+constexpr uint64_t ROPE_COLLISION_CATEGORY = 2;
+constexpr float ROPE_POINT_MASS = 0.35f;
+constexpr float ROPE_POINT_FRICTION = 0.15f;
+constexpr float ROPE_RAPIER_DAMPING_STRENGTH = 18.0f;
+constexpr float ROPE_RELATIVE_DAMPING = 0.5f * ROPE_POINT_MASS * ROPE_RAPIER_DAMPING_STRENGTH;
 
 int64_t packSectionPos(int x, int y, int z) {
     int64_t value = 0;
@@ -278,6 +317,10 @@ b3Vec3 addVec3(b3Vec3 a, b3Vec3 b) {
     return vec3(a.x + b.x, a.y + b.y, a.z + b.z);
 }
 
+b3Vec3 subVec3(b3Vec3 a, b3Vec3 b) {
+    return vec3(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
 b3Vec3 scaleVec3(b3Vec3 value, float scale) {
     return vec3(value.x * scale, value.y * scale, value.z * scale);
 }
@@ -292,6 +335,9 @@ b3Vec3 crossVec3(b3Vec3 a, b3Vec3 b) {
 float dotVec3(b3Vec3 a, b3Vec3 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
+
+void setBodyMassData(b3BodyId body, float mass, b3Vec3 center, b3Matrix3 inertia);
+b3Matrix3 boxInertia(double mass, double hx, double hy, double hz);
 
 b3Vec3 rotateVec3(b3Quat rotation, b3Vec3 value) {
     const b3Vec3 u = rotation.v;
@@ -335,6 +381,29 @@ bool isMotorJointConstraint(const ConstraintInfo& info) {
     return info.kind == ConstraintKind::Free || info.kind == ConstraintKind::GenericMotor;
 }
 
+MotorSpringSettings motorSpringSettings(jdouble stiffness, jdouble damping) {
+    const float springStiffness = std::max(0.0f, static_cast<float>(stiffness));
+    const float springDamping = std::max(0.0f, static_cast<float>(damping));
+    if (springStiffness <= 1.0e-6f) {
+        return MotorSpringSettings{0.0f, springDamping};
+    }
+
+    // Rapier's default joint motor model is acceleration-based:
+    // acceleration = stiffness * error + damping * velocity_error.
+    // Box3D's soft joint model takes natural frequency and damping ratio.
+    const float angularFrequency = std::sqrt(springStiffness);
+    float hertz = angularFrequency / (2.0f * B3_PI);
+    float dampingRatio = springDamping / (2.0f * angularFrequency);
+    if (!std::isfinite(hertz)) {
+        hertz = 0.0f;
+    }
+    if (!std::isfinite(dampingRatio)) {
+        dampingRatio = 0.0f;
+    }
+
+    return MotorSpringSettings{std::clamp(hertz, 0.0f, 120.0f), std::clamp(dampingRatio, 0.0f, 20.0f)};
+}
+
 ConstraintFrameInfo applyMotorTargetToFrame(const ConstraintFrameInfo& baseFrame, b3Vec3 linearTarget, b3Vec3 angularTarget) {
     ConstraintFrameInfo frame = baseFrame;
     const b3Vec3 rotatedLinearTarget = rotateVec3(baseFrame.rotation, linearTarget);
@@ -364,6 +433,15 @@ float motorLimit(jboolean hasMaxForce, jdouble maxForce) {
     }
 
     return unboundedMotorLimit();
+}
+
+float dampingOnlyMotorLimit(jboolean hasMaxForce, jdouble maxForce, jdouble damping) {
+    if (hasMaxForce != 0) {
+        return std::max(0.0f, static_cast<float>(maxForce));
+    }
+
+    const float dampingForce = std::max(0.0f, static_cast<float>(damping));
+    return std::isfinite(dampingForce) ? dampingForce : 0.0f;
 }
 
 b3Quat box3dFrameRotation(const ConstraintInfo& info, b3Quat publicRotation) {
@@ -485,9 +563,14 @@ int chunkIndex(int x, int y, int z) {
 }
 
 void setAwakeIfRequested(b3BodyId body, bool wake) {
-    if (wake && B3_IS_NON_NULL(body)) {
+    if (wake && B3_IS_NON_NULL(body) && b3Body_IsValid(body) && b3Body_GetType(body) != b3_staticBody) {
         b3Body_SetAwake(body, true);
     }
+}
+
+void wakeConstraintBodies(Box3DScene* scene, const ConstraintInfo& info) {
+    setAwakeIfRequested(constraintBodyForId(scene, info.bodyIdA), true);
+    setAwakeIfRequested(constraintBodyForId(scene, info.bodyIdB), true);
 }
 
 void destroyChunkShapes(ChunkShapes& chunk) {
@@ -551,7 +634,10 @@ bool isMergeableFullBlock(int packedState) {
     }
 
     const VoxelCollider& collider = gVoxelColliders[colliderIndex];
-    return !collider.isFluid && collider.boxes.size() == 1 && isFullUnitBox(collider.boxes.front());
+    return !collider.isFluid
+        && collider.contactEvents == nullptr
+        && collider.boxes.size() == 1
+        && isFullUnitBox(collider.boxes.front());
 }
 
 bool isMergeableFullBlock(int packedState, std::unordered_map<int, bool>& cache) {
@@ -618,8 +704,11 @@ void createBoxShapeForRegion(
     b3ShapeDef shapeDef = b3DefaultShapeDef();
     shapeDef.baseMaterial.friction = collider.friction;
     shapeDef.baseMaterial.restitution = collider.restitution;
+    shapeDef.filter.categoryBits = LEVEL_COLLISION_CATEGORY;
+    shapeDef.filter.maskBits = LEVEL_COLLISION_CATEGORY | ROPE_COLLISION_CATEGORY;
     shapeDef.enableHitEvents = true;
     shapeDef.enableContactEvents = true;
+    shapeDef.enablePreSolveEvents = ownerId < 0 && collider.contactEvents != nullptr;
     shapeDef.invokeContactCreation = ownerId >= 0;
     shapeDef.updateBodyMass = false;
 
@@ -628,6 +717,7 @@ void createBoxShapeForRegion(
     data.blockX = minX;
     data.blockY = minY;
     data.blockZ = minZ;
+    data.colliderIndex = colliderIndex;
     data.voxelState = packedState & 0xFFFF;
     shapeDef.userData = &data;
 
@@ -681,8 +771,11 @@ void createBoxShapeForBlock(Box3DScene* scene, ChunkShapes& chunk, b3BodyId body
         b3ShapeDef shapeDef = b3DefaultShapeDef();
         shapeDef.baseMaterial.friction = collider.friction;
         shapeDef.baseMaterial.restitution = collider.restitution;
+        shapeDef.filter.categoryBits = LEVEL_COLLISION_CATEGORY;
+        shapeDef.filter.maskBits = LEVEL_COLLISION_CATEGORY | ROPE_COLLISION_CATEGORY;
         shapeDef.enableHitEvents = true;
         shapeDef.enableContactEvents = true;
+        shapeDef.enablePreSolveEvents = ownerId < 0 && collider.contactEvents != nullptr;
         shapeDef.invokeContactCreation = ownerId >= 0;
         shapeDef.updateBodyMass = false;
 
@@ -691,6 +784,7 @@ void createBoxShapeForBlock(Box3DScene* scene, ChunkShapes& chunk, b3BodyId body
         data.blockX = blockX;
         data.blockY = blockY;
         data.blockZ = blockZ;
+        data.colliderIndex = colliderIndex;
         data.voxelState = voxelState;
         shapeDef.userData = &data;
 
@@ -995,6 +1089,222 @@ void createBody(Box3DScene* scene, int id, b3BodyType type, const std::array<dou
     scene->bodies[id] = std::move(info);
 }
 
+b3Transform identityFrame() {
+    return transform(vec3(0.0f, 0.0f, 0.0f), quat(0.0f, 0.0f, 0.0f, 1.0f));
+}
+
+bool isValidBody(b3BodyId body) {
+    return B3_IS_NON_NULL(body) && b3Body_IsValid(body);
+}
+
+bool isValidJoint(b3JointId joint) {
+    return B3_IS_NON_NULL(joint) && b3Joint_IsValid(joint);
+}
+
+b3BodyId createRopePointBody(Box3DScene* scene, double x, double y, double z, double pointRadius) {
+    const float radius = std::max(B3_LINEAR_SLOP, static_cast<float>(pointRadius));
+
+    b3BodyDef bodyDef = b3DefaultBodyDef();
+    bodyDef.type = b3_dynamicBody;
+    bodyDef.position = b3Pos{x, y, z};
+    bodyDef.rotation = quat(0.0f, 0.0f, 0.0f, 1.0f);
+    bodyDef.linearDamping = scene->universalDrag;
+    bodyDef.angularDamping = scene->universalDrag;
+    bodyDef.motionLocks.angularX = true;
+    bodyDef.motionLocks.angularY = true;
+    bodyDef.motionLocks.angularZ = true;
+    bodyDef.enableSleep = true;
+    bodyDef.isAwake = true;
+    bodyDef.isBullet = true;
+    bodyDef.enableContactRecycling = true;
+
+    b3BodyId body = b3CreateBody(scene->world, &bodyDef);
+    if (!isValidBody(body)) {
+        return b3_nullBodyId;
+    }
+
+    b3BoxHull hull = b3MakeBoxHull(radius, radius, radius);
+    b3ShapeDef shapeDef = b3DefaultShapeDef();
+    shapeDef.baseMaterial.friction = ROPE_POINT_FRICTION;
+    shapeDef.filter.categoryBits = ROPE_COLLISION_CATEGORY;
+    shapeDef.filter.maskBits = LEVEL_COLLISION_CATEGORY;
+    shapeDef.updateBodyMass = false;
+    shapeDef.enableHitEvents = false;
+    shapeDef.enableContactEvents = false;
+
+    b3ShapeId shape = b3CreateHullShape(body, &shapeDef, &hull.base);
+    if (B3_IS_NULL(shape)) {
+        b3DestroyBody(body);
+        return b3_nullBodyId;
+    }
+
+    setBodyMassData(body, ROPE_POINT_MASS, vec3(0.0f, 0.0f, 0.0f), boxInertia(ROPE_POINT_MASS, radius, radius, radius));
+    return body;
+}
+
+float ropeSegmentLength(double length) {
+    const float value = static_cast<float>(length);
+    if (!std::isfinite(value) || value <= 0.0f) {
+        return B3_LINEAR_SLOP;
+    }
+
+    return std::max(B3_LINEAR_SLOP, value);
+}
+
+RopeSegmentInfo createRopeSegment(Box3DScene* scene, b3BodyId bodyA, b3BodyId bodyB, double length) {
+    RopeSegmentInfo segment{};
+    if (!isValidBody(bodyA) || !isValidBody(bodyB)) {
+        return segment;
+    }
+
+    segment.bodyA = bodyA;
+    segment.bodyB = bodyB;
+
+    const float maxLength = ropeSegmentLength(length);
+    b3DistanceJointDef distanceDef = b3DefaultDistanceJointDef();
+    configureJointBase(distanceDef.base, bodyA, bodyB, identityFrame(), identityFrame(), false);
+    distanceDef.length = maxLength;
+    // Box3D only honors distance limits when spring mode is enabled. With hertz zero
+    // this behaves as a one-sided max-length rope limit, not a rest-length spring.
+    distanceDef.enableSpring = true;
+    distanceDef.hertz = 0.0f;
+    distanceDef.dampingRatio = 0.0f;
+    distanceDef.enableLimit = true;
+    distanceDef.minLength = B3_LINEAR_SLOP;
+    distanceDef.maxLength = maxLength;
+    segment.distanceJoint = b3CreateDistanceJoint(scene->world, &distanceDef);
+
+    return segment;
+}
+
+void setRopeSegmentLength(const RopeSegmentInfo& segment, double length) {
+    if (!isValidJoint(segment.distanceJoint)) {
+        return;
+    }
+
+    const float maxLength = ropeSegmentLength(length);
+    b3DistanceJoint_SetLength(segment.distanceJoint, maxLength);
+    b3DistanceJoint_EnableLimit(segment.distanceJoint, true);
+    b3DistanceJoint_SetLengthRange(segment.distanceJoint, B3_LINEAR_SLOP, maxLength);
+}
+
+void destroyJointIfValid(b3JointId joint) {
+    if (isValidJoint(joint)) {
+        b3DestroyJoint(joint, true);
+    }
+}
+
+void destroyRopeSegment(const RopeSegmentInfo& segment) {
+    destroyJointIfValid(segment.distanceJoint);
+}
+
+void destroyRopeAttachment(RopeAttachmentInfo& attachment) {
+    destroyJointIfValid(attachment.joint);
+    attachment.joint = b3_nullJointId;
+}
+
+RopeAttachmentInfo createRopeAttachment(Box3DScene* scene, int bodyId, ConstraintFrameInfo frame, b3BodyId ropeBody) {
+    RopeAttachmentInfo attachment{};
+    attachment.bodyId = bodyId;
+    attachment.frame = frame;
+
+    b3BodyId anchorBody = constraintBodyForId(scene, bodyId);
+    if (!isValidBody(anchorBody) || !isValidBody(ropeBody)) {
+        return attachment;
+    }
+
+    b3DistanceJointDef def = b3DefaultDistanceJointDef();
+    configureJointBase(def.base, anchorBody, ropeBody, constraintFrame(scene, bodyId, frame), identityFrame(), false);
+    def.length = B3_LINEAR_SLOP;
+    def.enableSpring = false;
+    attachment.joint = b3CreateDistanceJoint(scene->world, &def);
+    return attachment;
+}
+
+bool refreshRopeAttachment(Box3DScene* scene, RopeAttachmentInfo& attachment, b3BodyId ropeBody) {
+    if (!isValidJoint(attachment.joint) || !isValidBody(ropeBody)) {
+        attachment.joint = b3_nullJointId;
+        return false;
+    }
+
+    b3BodyId anchorBody = constraintBodyForId(scene, attachment.bodyId);
+    if (!isValidBody(anchorBody)) {
+        destroyRopeAttachment(attachment);
+        return false;
+    }
+
+    b3Joint_SetLocalFrameA(attachment.joint, constraintFrame(scene, attachment.bodyId, attachment.frame));
+    b3Joint_SetLocalFrameB(attachment.joint, identityFrame());
+    return true;
+}
+
+void refreshRopeAttachments(Box3DScene* scene) {
+    for (auto& entry : scene->ropes) {
+        RopeInfo& rope = entry.second;
+        if (rope.hasStartAttachment) {
+            if (rope.points.empty() || !refreshRopeAttachment(scene, rope.startAttachment, rope.points.front())) {
+                rope.hasStartAttachment = false;
+            }
+        }
+
+        if (rope.hasEndAttachment) {
+            if (rope.points.empty() || !refreshRopeAttachment(scene, rope.endAttachment, rope.points.back())) {
+                rope.hasEndAttachment = false;
+            }
+        }
+    }
+}
+
+void applyRopeSegmentDamping(Box3DScene* scene) {
+    for (auto& entry : scene->ropes) {
+        RopeInfo& rope = entry.second;
+        for (const RopeSegmentInfo& segment : rope.segments) {
+            if (!isValidBody(segment.bodyA) || !isValidBody(segment.bodyB)) {
+                continue;
+            }
+
+            const b3Vec3 velocityA = b3Body_GetLinearVelocity(segment.bodyA);
+            const b3Vec3 velocityB = b3Body_GetLinearVelocity(segment.bodyB);
+            const b3Vec3 relativeVelocity = subVec3(velocityB, velocityA);
+            const b3Vec3 forceOnA = scaleVec3(relativeVelocity, ROPE_RELATIVE_DAMPING);
+            if (dotVec3(forceOnA, forceOnA) <= 1.0e-8f) {
+                continue;
+            }
+
+            b3Body_ApplyForceToCenter(segment.bodyA, forceOnA, true);
+            b3Body_ApplyForceToCenter(segment.bodyB, scaleVec3(forceOnA, -1.0f), true);
+        }
+    }
+}
+
+void destroyRopeInfo(RopeInfo& rope) {
+    if (rope.hasStartAttachment) {
+        destroyRopeAttachment(rope.startAttachment);
+        rope.hasStartAttachment = false;
+    }
+    if (rope.hasEndAttachment) {
+        destroyRopeAttachment(rope.endAttachment);
+        rope.hasEndAttachment = false;
+    }
+
+    for (const RopeSegmentInfo& segment : rope.segments) {
+        destroyRopeSegment(segment);
+    }
+    rope.segments.clear();
+
+    for (b3BodyId body : rope.points) {
+        if (isValidBody(body)) {
+            b3DestroyBody(body);
+        }
+    }
+    rope.points.clear();
+}
+
+RopeInfo* findRope(Box3DScene* scene, jlong ropeHandle) {
+    auto it = scene->ropes.find(static_cast<uint64_t>(ropeHandle));
+    return it == scene->ropes.end() ? nullptr : &it->second;
+}
+
 ShapeUserData* shapeUserData(b3ShapeId shape) {
     if (B3_IS_NULL(shape) || !b3Shape_IsValid(shape)) {
         return nullptr;
@@ -1019,6 +1329,133 @@ b3Vec3 localVectorForShape(b3ShapeId shape, b3Vec3 vector) {
     }
 
     return b3Body_GetLocalVector(body, vector);
+}
+
+struct JniEnvScope {
+    JNIEnv* env = nullptr;
+    bool attached = false;
+
+    JniEnvScope() {
+        if (gJvm == nullptr) {
+            return;
+        }
+
+        void* rawEnv = nullptr;
+        const jint status = gJvm->GetEnv(&rawEnv, JNI_VERSION_1_8);
+        if (status == JNI_OK) {
+            env = static_cast<JNIEnv*>(rawEnv);
+            return;
+        }
+
+        if (status == JNI_EDETACHED && gJvm->AttachCurrentThread(&rawEnv, nullptr) == JNI_OK) {
+            env = static_cast<JNIEnv*>(rawEnv);
+            attached = true;
+        }
+    }
+
+    ~JniEnvScope() {
+        if (attached && gJvm != nullptr) {
+            gJvm->DetachCurrentThread();
+        }
+    }
+};
+
+double contactImpactVelocity(b3ShapeId shapeA, b3ShapeId shapeB, b3Pos point, b3Vec3 normal) {
+    const b3BodyId bodyA = b3Shape_GetBody(shapeA);
+    const b3BodyId bodyB = b3Shape_GetBody(shapeB);
+    const b3Vec3 velocityA = isValidBody(bodyA) ? b3Body_GetWorldPointVelocity(bodyA, point) : vec3(0.0f, 0.0f, 0.0f);
+    const b3Vec3 velocityB = isValidBody(bodyB) ? b3Body_GetWorldPointVelocity(bodyB, point) : vec3(0.0f, 0.0f, 0.0f);
+    return std::abs(static_cast<double>(dotVec3(subVec3(velocityA, velocityB), normal)));
+}
+
+bool invokeBlockCollisionCallback(
+    Box3DScene*,
+    const ShapeUserData* data,
+    const ShapeUserData* otherData,
+    b3Pos point,
+    double impactVelocity) {
+    // Rapier skips block callbacks for level colliders that own chunk data. Match
+    // that behavior by only invoking callbacks on terrain/global block shapes.
+    if (data == nullptr || data->ownerId >= 0 || data->colliderIndex < 0) {
+        return false;
+    }
+
+    jobject contactEvents = nullptr;
+    jmethodID contactMethod = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gColliderMutex);
+        if (data->colliderIndex >= static_cast<int>(gVoxelColliders.size())) {
+            return false;
+        }
+
+        const VoxelCollider& collider = gVoxelColliders[data->colliderIndex];
+        contactEvents = collider.contactEvents;
+        contactMethod = collider.contactMethod;
+    }
+
+    if (contactEvents == nullptr || contactMethod == nullptr) {
+        return false;
+    }
+
+    JniEnvScope scope;
+    JNIEnv* env = scope.env;
+    if (env == nullptr) {
+        return false;
+    }
+
+    const bool hasOtherBlock = otherData != nullptr && otherData->colliderIndex >= 0;
+    jobject result = env->CallObjectMethod(
+        contactEvents,
+        contactMethod,
+        static_cast<jint>(data->blockX),
+        static_cast<jint>(data->blockY),
+        static_cast<jint>(data->blockZ),
+        static_cast<jint>(hasOtherBlock ? otherData->blockX : 0),
+        static_cast<jint>(hasOtherBlock ? otherData->blockY : 0),
+        static_cast<jint>(hasOtherBlock ? otherData->blockZ : 0),
+        static_cast<jdouble>(point.x),
+        static_cast<jdouble>(point.y),
+        static_cast<jdouble>(point.z),
+        static_cast<jdouble>(impactVelocity),
+        static_cast<jboolean>(hasOtherBlock ? JNI_TRUE : JNI_FALSE));
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return false;
+    }
+
+    if (result == nullptr) {
+        return false;
+    }
+
+    jdouble values[4] = {0.0, 0.0, 0.0, 0.0};
+    auto resultArray = static_cast<jdoubleArray>(result);
+    const jsize length = env->GetArrayLength(resultArray);
+    if (length > 0) {
+        env->GetDoubleArrayRegion(resultArray, 0, std::min<jsize>(length, 4), values);
+    }
+    env->DeleteLocalRef(result);
+
+    return values[3] > 0.0;
+}
+
+bool preSolveContact(b3ShapeId shapeIdA, b3ShapeId shapeIdB, b3Pos point, b3Vec3 normal, void* context) {
+    auto* scene = static_cast<Box3DScene*>(context);
+    if (scene == nullptr) {
+        return true;
+    }
+
+    const ShapeUserData* dataA = shapeUserData(shapeIdA);
+    const ShapeUserData* dataB = shapeUserData(shapeIdB);
+    if (dataA == nullptr && dataB == nullptr) {
+        return true;
+    }
+
+    const double impactVelocity = contactImpactVelocity(shapeIdA, shapeIdB, point, normal);
+    const bool removeA = invokeBlockCollisionCallback(scene, dataA, dataB, point, impactVelocity);
+    const bool removeB = invokeBlockCollisionCallback(scene, dataB, dataA, point, impactVelocity);
+    return !(removeA || removeB);
 }
 
 void appendCollision(Box3DScene* scene, const b3ContactHitEvent& hit) {
@@ -1087,6 +1524,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_B
 
     scene->universalDrag = static_cast<float>(universalDrag);
     scene->world = b3CreateWorld(&worldDef);
+    b3World_SetPreSolveCallback(scene->world, preSolveContact, scene);
 
     b3BodyDef groundDef = b3DefaultBodyDef();
     groundDef.type = b3_staticBody;
@@ -1116,6 +1554,8 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
 
     flushDirtyChunks(scene);
     refreshConstraints(scene);
+    refreshRopeAttachments(scene);
+    applyRopeSegmentDamping(scene);
     b3World_Step(scene->world, static_cast<float>(timeStep), scene->subStepCount);
     collectCollisions(scene);
 }
@@ -1133,6 +1573,11 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         destroyChunk(entry.second);
     }
     scene->globalChunks.clear();
+
+    for (auto& entry : scene->ropes) {
+        destroyRopeInfo(entry.second);
+    }
+    scene->ropes.clear();
 
     for (auto& entry : scene->bodies) {
         destroyBodyInfo(entry.second);
@@ -1215,6 +1660,8 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     b3BoxHull hull = b3MakeBoxHull(static_cast<float>(halfExtentsX), static_cast<float>(halfExtentsY), static_cast<float>(halfExtentsZ));
     b3ShapeDef shapeDef = b3DefaultShapeDef();
     shapeDef.density = mass > 0.0 ? static_cast<float>(mass / (8.0 * halfExtentsX * halfExtentsY * halfExtentsZ)) : 1.0f;
+    shapeDef.filter.categoryBits = LEVEL_COLLISION_CATEGORY;
+    shapeDef.filter.maskBits = LEVEL_COLLISION_CATEGORY | ROPE_COLLISION_CATEGORY;
     shapeDef.enableHitEvents = true;
     shapeDef.enableContactEvents = true;
 
@@ -1456,6 +1903,14 @@ extern "C" JNIEXPORT jint JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     collider.isFluid = isFluid;
     if (contactEvents != nullptr) {
         collider.contactEvents = env->NewGlobalRef(contactEvents);
+        jclass contactClass = env->GetObjectClass(contactEvents);
+        collider.contactMethod = env->GetMethodID(contactClass, "onCollision", "(IIIIIIDDDDZ)[D");
+        env->DeleteLocalRef(contactClass);
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+            collider.contactMethod = nullptr;
+        }
     }
 
     gVoxelColliders.push_back(collider);
@@ -1683,6 +2138,249 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         values = {value.x, value.y, value.z};
     }
     env->SetDoubleArrayRegion(store, 0, static_cast<jsize>(values.size()), values.data());
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_createRope(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jdouble pointRadius,
+    jdouble firstJointLength,
+    jdoubleArray points,
+    jint pointCount) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr || pointCount <= 0) {
+        return 0;
+    }
+
+    std::vector<jdouble> coordinates(static_cast<size_t>(pointCount) * 3);
+    env->GetDoubleArrayRegion(points, 0, static_cast<jsize>(coordinates.size()), coordinates.data());
+
+    RopeInfo rope{};
+    rope.pointRadius = pointRadius;
+    rope.firstSegmentLength = firstJointLength;
+    rope.points.reserve(static_cast<size_t>(pointCount));
+    rope.segments.reserve(pointCount > 0 ? static_cast<size_t>(pointCount - 1) : 0);
+
+    for (int i = 0; i < pointCount; ++i) {
+        b3BodyId body = createRopePointBody(scene, coordinates[i * 3], coordinates[i * 3 + 1], coordinates[i * 3 + 2], pointRadius);
+        if (!isValidBody(body)) {
+            destroyRopeInfo(rope);
+            return 0;
+        }
+
+        rope.points.push_back(body);
+    }
+
+    for (int i = 1; i < pointCount; ++i) {
+        const double segmentLength = i == 1 ? firstJointLength : 1.0;
+        RopeSegmentInfo segment = createRopeSegment(scene, rope.points[static_cast<size_t>(i - 1)], rope.points[static_cast<size_t>(i)], segmentLength);
+        if (!isValidJoint(segment.distanceJoint)) {
+            destroyRopeInfo(rope);
+            return 0;
+        }
+
+        rope.segments.push_back(segment);
+    }
+
+    const uint64_t handle = scene->nextRopeId++;
+    scene->ropes.emplace(handle, std::move(rope));
+    return static_cast<jlong>(handle);
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_queryRope(
+    JNIEnv* env,
+    jclass,
+    jlong sceneHandle,
+    jlong ropeHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    RopeInfo* rope = scene == nullptr ? nullptr : findRope(scene, ropeHandle);
+    if (rope == nullptr || rope->points.empty()) {
+        return env->NewDoubleArray(0);
+    }
+
+    std::vector<jdouble> coordinates(rope->points.size() * 3);
+    for (size_t i = 0; i < rope->points.size(); ++i) {
+        b3BodyId body = rope->points[i];
+        if (!isValidBody(body)) {
+            continue;
+        }
+
+        b3Pos position = b3Body_GetPosition(body);
+        coordinates[i * 3] = position.x;
+        coordinates[i * 3 + 1] = position.y;
+        coordinates[i * 3 + 2] = position.z;
+    }
+
+    jdoubleArray array = env->NewDoubleArray(static_cast<jsize>(coordinates.size()));
+    env->SetDoubleArrayRegion(array, 0, static_cast<jsize>(coordinates.size()), coordinates.data());
+    return array;
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeRope(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong ropeHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    if (scene == nullptr) {
+        return;
+    }
+
+    auto it = scene->ropes.find(static_cast<uint64_t>(ropeHandle));
+    if (it == scene->ropes.end()) {
+        return;
+    }
+
+    destroyRopeInfo(it->second);
+    scene->ropes.erase(it);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setRopeAttachment(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong ropeHandle,
+    jint subLevelId,
+    jdouble x,
+    jdouble y,
+    jdouble z,
+    jboolean end) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    RopeInfo* rope = scene == nullptr ? nullptr : findRope(scene, ropeHandle);
+    if (rope == nullptr || rope->points.empty()) {
+        return;
+    }
+
+    RopeAttachmentInfo& attachment = end ? rope->endAttachment : rope->startAttachment;
+    bool& hasAttachment = end ? rope->hasEndAttachment : rope->hasStartAttachment;
+    if (hasAttachment) {
+        destroyRopeAttachment(attachment);
+        hasAttachment = false;
+    }
+
+    const ConstraintFrameInfo frame = constraintFrameInfo(
+        x,
+        y,
+        z,
+        quat(0.0f, 0.0f, 0.0f, 1.0f));
+    const b3BodyId ropeBody = end ? rope->points.back() : rope->points.front();
+    attachment = createRopeAttachment(scene, subLevelId, frame, ropeBody);
+    hasAttachment = isValidJoint(attachment.joint);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_addRopePointAtStart(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong ropeHandle,
+    jdouble x,
+    jdouble y,
+    jdouble z) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    RopeInfo* rope = scene == nullptr ? nullptr : findRope(scene, ropeHandle);
+    if (rope == nullptr) {
+        return;
+    }
+
+    if (rope->hasStartAttachment) {
+        destroyRopeAttachment(rope->startAttachment);
+        rope->hasStartAttachment = false;
+    }
+
+    b3BodyId newBody = createRopePointBody(scene, x, y, z, rope->pointRadius);
+    if (!isValidBody(newBody)) {
+        return;
+    }
+
+    if (rope->points.empty()) {
+        rope->points.push_back(newBody);
+        return;
+    }
+
+    if (!rope->segments.empty()) {
+        setRopeSegmentLength(rope->segments.front(), 1.0);
+    }
+
+    RopeSegmentInfo firstSegment = createRopeSegment(scene, newBody, rope->points.front(), rope->firstSegmentLength);
+    if (!isValidJoint(firstSegment.distanceJoint)) {
+        b3DestroyBody(newBody);
+        return;
+    }
+
+    rope->points.insert(rope->points.begin(), newBody);
+    rope->segments.insert(rope->segments.begin(), firstSegment);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_removeRopePointAtStart(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong ropeHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    RopeInfo* rope = scene == nullptr ? nullptr : findRope(scene, ropeHandle);
+    if (rope == nullptr || rope->points.empty()) {
+        return;
+    }
+
+    if (rope->hasStartAttachment) {
+        destroyRopeAttachment(rope->startAttachment);
+        rope->hasStartAttachment = false;
+    }
+
+    if (rope->points.size() == 1 && rope->hasEndAttachment) {
+        destroyRopeAttachment(rope->endAttachment);
+        rope->hasEndAttachment = false;
+    }
+
+    if (!rope->segments.empty()) {
+        destroyRopeSegment(rope->segments.front());
+        rope->segments.erase(rope->segments.begin());
+    }
+
+    b3BodyId removed = rope->points.front();
+    if (isValidBody(removed)) {
+        b3DestroyBody(removed);
+    }
+    rope->points.erase(rope->points.begin());
+
+    if (!rope->segments.empty()) {
+        setRopeSegmentLength(rope->segments.front(), rope->firstSegmentLength);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_wakeUpRope(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong ropeHandle) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    RopeInfo* rope = scene == nullptr ? nullptr : findRope(scene, ropeHandle);
+    if (rope == nullptr) {
+        return;
+    }
+
+    for (b3BodyId body : rope->points) {
+        setAwakeIfRequested(body, true);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setRopeFirstSegmentLength(
+    JNIEnv*,
+    jclass,
+    jlong sceneHandle,
+    jlong ropeHandle,
+    jdouble firstSegmentLength) {
+    Box3DScene* scene = sceneFromHandle(sceneHandle);
+    RopeInfo* rope = scene == nullptr ? nullptr : findRope(scene, ropeHandle);
+    if (rope == nullptr) {
+        return;
+    }
+
+    rope->firstSegmentLength = firstSegmentLength;
+    if (!rope->segments.empty()) {
+        setRopeSegmentLength(rope->segments.front(), firstSegmentLength);
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_createKinematicContraption(
@@ -2035,6 +2733,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         box3dFrameRotation(*info, quat(static_cast<float>(localQX), static_cast<float>(localQY), static_cast<float>(localQZ), static_cast<float>(localQW))));
     updateMotorTargetFrames(*info);
     refreshConstraint(scene, *info);
+    wakeConstraintBodies(scene, *info);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Box3DNative_setConstraintLimit(
@@ -2087,50 +2786,57 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         return;
     }
 
-    const float hertz = std::max(0.0f, static_cast<float>(stiffness));
-    const float dampingRatio = std::max(0.0f, static_cast<float>(damping));
     if (isMotorJointConstraint(*info) && axis >= 0 && axis < 6) {
         const float maxMotorForce = motorLimit(hasMaxForce, maxForce);
+        const float maxDampingForce = dampingOnlyMotorLimit(hasMaxForce, maxForce, damping);
         if (axis < 3) {
+            const MotorSpringSettings spring = motorSpringSettings(stiffness, damping);
             vectorComponent(info->linearMotorTarget, axis) = static_cast<float>(target);
-            b3MotorJoint_SetLinearHertz(info->joint, hertz);
-            b3MotorJoint_SetLinearDampingRatio(info->joint, dampingRatio);
-            b3MotorJoint_SetMaxSpringForce(info->joint, hertz > 0.0f ? maxMotorForce : 0.0f);
+            b3MotorJoint_SetLinearHertz(info->joint, spring.hertz);
+            b3MotorJoint_SetLinearDampingRatio(info->joint, spring.dampingRatio);
+            b3MotorJoint_SetMaxSpringForce(info->joint, spring.hertz > 0.0f ? maxMotorForce : 0.0f);
             b3MotorJoint_SetLinearVelocity(info->joint, vec3(0.0f, 0.0f, 0.0f));
-            b3MotorJoint_SetMaxVelocityForce(info->joint, hertz <= 0.0f && dampingRatio > 0.0f ? maxMotorForce : 0.0f);
+            b3MotorJoint_SetMaxVelocityForce(info->joint, spring.hertz <= 0.0f && spring.dampingRatio > 0.0f ? maxDampingForce : 0.0f);
         } else {
+            const MotorSpringSettings spring = motorSpringSettings(stiffness, damping);
             vectorComponent(info->angularMotorTarget, axis - 3) = static_cast<float>(target);
-            b3MotorJoint_SetAngularHertz(info->joint, hertz);
-            b3MotorJoint_SetAngularDampingRatio(info->joint, dampingRatio);
-            b3MotorJoint_SetMaxSpringTorque(info->joint, hertz > 0.0f ? maxMotorForce : 0.0f);
+            b3MotorJoint_SetAngularHertz(info->joint, spring.hertz);
+            b3MotorJoint_SetAngularDampingRatio(info->joint, spring.dampingRatio);
+            b3MotorJoint_SetMaxSpringTorque(info->joint, spring.hertz > 0.0f ? maxMotorForce : 0.0f);
             b3MotorJoint_SetAngularVelocity(info->joint, vec3(0.0f, 0.0f, 0.0f));
-            b3MotorJoint_SetMaxVelocityTorque(info->joint, hertz <= 0.0f && dampingRatio > 0.0f ? maxMotorForce : 0.0f);
+            b3MotorJoint_SetMaxVelocityTorque(info->joint, spring.hertz <= 0.0f && spring.dampingRatio > 0.0f ? maxDampingForce : 0.0f);
         }
 
         updateMotorTargetFrames(*info);
         refreshConstraint(scene, *info);
+        wakeConstraintBodies(scene, *info);
     } else if ((info->kind == ConstraintKind::Rotary || info->kind == ConstraintKind::GenericRevolute) && axis == info->primaryAxis) {
+        const MotorSpringSettings spring = motorSpringSettings(stiffness, damping);
         b3RevoluteJoint_EnableSpring(info->joint, true);
-        b3RevoluteJoint_SetSpringHertz(info->joint, hertz);
-        b3RevoluteJoint_SetSpringDampingRatio(info->joint, dampingRatio);
+        b3RevoluteJoint_SetSpringHertz(info->joint, spring.hertz);
+        b3RevoluteJoint_SetSpringDampingRatio(info->joint, spring.dampingRatio);
         b3RevoluteJoint_SetTargetAngle(info->joint, static_cast<float>(target));
         if (hasMaxForce) {
             b3RevoluteJoint_SetMaxMotorTorque(info->joint, static_cast<float>(maxForce));
         }
+        wakeConstraintBodies(scene, *info);
     } else if (info->kind == ConstraintKind::GenericPrismatic && axis == info->primaryAxis) {
+        const MotorSpringSettings spring = motorSpringSettings(stiffness, damping);
         b3PrismaticJoint_EnableSpring(info->joint, true);
-        b3PrismaticJoint_SetSpringHertz(info->joint, hertz);
-        b3PrismaticJoint_SetSpringDampingRatio(info->joint, dampingRatio);
+        b3PrismaticJoint_SetSpringHertz(info->joint, spring.hertz);
+        b3PrismaticJoint_SetSpringDampingRatio(info->joint, spring.dampingRatio);
         b3PrismaticJoint_SetTargetTranslation(info->joint, static_cast<float>(target));
         if (hasMaxForce) {
             b3PrismaticJoint_SetMaxMotorForce(info->joint, static_cast<float>(maxForce));
         }
+        wakeConstraintBodies(scene, *info);
     } else if (info->kind == ConstraintKind::GenericSpherical && axis >= 3) {
+        const MotorSpringSettings spring = motorSpringSettings(stiffness, damping);
         const b3Vec3 localAxis = axisVector(axis - 3);
         const float halfAngle = static_cast<float>(target) * 0.5f;
         b3SphericalJoint_EnableSpring(info->joint, true);
-        b3SphericalJoint_SetSpringHertz(info->joint, hertz);
-        b3SphericalJoint_SetSpringDampingRatio(info->joint, dampingRatio);
+        b3SphericalJoint_SetSpringHertz(info->joint, spring.hertz);
+        b3SphericalJoint_SetSpringDampingRatio(info->joint, spring.dampingRatio);
         b3SphericalJoint_SetTargetRotation(info->joint, quat(
             localAxis.x * std::sin(halfAngle),
             localAxis.y * std::sin(halfAngle),
@@ -2139,6 +2845,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
         if (hasMaxForce) {
             b3SphericalJoint_SetMaxMotorTorque(info->joint, static_cast<float>(maxForce));
         }
+        wakeConstraintBodies(scene, *info);
     }
 }
 
@@ -2202,7 +2909,8 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
     jclass,
     jlong sceneHandle,
     jdouble contactNaturalFrequency,
-    jdouble contactDampingRatio) {
+    jdouble contactDampingRatio,
+    jdouble contactCorrectionSpeed) {
     Box3DScene* scene = sceneFromHandle(sceneHandle);
     if (scene == nullptr) {
         return;
@@ -2210,6 +2918,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_ryanhcode_sable_physics_impl_box3d_Bo
 
     scene->contactHertz = static_cast<float>(contactNaturalFrequency);
     scene->contactDampingRatio = static_cast<float>(contactDampingRatio);
+    scene->contactSpeed = static_cast<float>(contactCorrectionSpeed);
     b3World_SetContactTuning(scene->world, scene->contactHertz, scene->contactDampingRatio, scene->contactSpeed);
 }
 

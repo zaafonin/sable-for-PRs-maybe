@@ -269,7 +269,7 @@ public class Box3DPhysicsPipeline implements PhysicsPipeline {
 
     @Override
     public RopeHandle addRope(final RopePhysicsObject rope) {
-        throw new UnsupportedOperationException("The Box3D backend does not implement Sable rope objects yet");
+        return Box3DRopeHandle.create(this.scene.handle(), rope.getCollisionRadius(), rope.getPoints());
     }
 
     @Override
@@ -543,7 +543,7 @@ public class Box3DPhysicsPipeline implements PhysicsPipeline {
 
     @Override
     public void updateConfigFrom(final PhysicsConfigData data) {
-        Box3DNative.configFrequencyAndDamping(this.scene.handle(), data.contactSpringFrequency, data.contactSpringDampingRatio);
+        Box3DNative.configFrequencyAndDamping(this.scene.handle(), data.contactSpringFrequency, data.contactSpringDampingRatio, data.contactCorrectionSpeed);
         Box3DNative.configSolverIterations(this.scene.handle(), data.solverIterations, data.pgsIterations, data.stabilizationIterations, data.box3dInternalSubsteps);
         Box3DNative.configMinIslandSize(this.scene.handle(), data.minDynamicBodiesPerIsland);
     }

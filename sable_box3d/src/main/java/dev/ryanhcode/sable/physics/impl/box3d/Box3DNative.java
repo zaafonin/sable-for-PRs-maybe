@@ -220,6 +220,22 @@ public final class Box3DNative {
 
     static native void getAngularVelocity(long sceneHandle, int bodyID, double[] store);
 
+    static native long createRope(long sceneHandle, double pointRadius, double firstJointLength, double[] points, int pointCount);
+
+    static native double[] queryRope(long sceneHandle, long ropeId);
+
+    static native void removeRope(long sceneHandle, long ropeId);
+
+    static native void setRopeAttachment(long sceneHandle, long ropeId, int subLevelId, double x, double y, double z, boolean end);
+
+    static native void addRopePointAtStart(long sceneHandle, long ropeId, double x, double y, double z);
+
+    static native void removeRopePointAtStart(long sceneHandle, long ropeId);
+
+    static native void wakeUpRope(long sceneHandle, long ropeId);
+
+    static native void setRopeFirstSegmentLength(long sceneHandle, long ropeId, double firstSegmentLength);
+
     static native void createKinematicContraption(long sceneHandle, int mountId, int id, double[] pose);
 
     static native void removeKinematicContraption(long sceneHandle, int id);
@@ -321,7 +337,7 @@ public final class Box3DNative {
 
     static native boolean isConstraintValid(long sceneHandle, long constraintHandle);
 
-    static native void configFrequencyAndDamping(long sceneHandle, double contactNaturalFrequency, double contactDampingRatio);
+    static native void configFrequencyAndDamping(long sceneHandle, double contactNaturalFrequency, double contactDampingRatio, double contactCorrectionSpeed);
 
     static native void configSolverIterations(long sceneHandle, int solverIterations, int pgsIterations, int stabilizationIterations, int box3dInternalSubsteps);
 

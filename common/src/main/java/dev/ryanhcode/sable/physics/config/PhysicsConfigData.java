@@ -22,6 +22,11 @@ public class PhysicsConfigData {
     public double contactSpringFrequency = 40.0;
 
     /**
+     * Maximum speed at which the contact solver may correct overlap.
+     */
+    public double contactCorrectionSpeed = 40.0;
+
+    /**
      * Minimum number of dynamic bodies in each active island.
      */
     public int minDynamicBodiesPerIsland = 128;

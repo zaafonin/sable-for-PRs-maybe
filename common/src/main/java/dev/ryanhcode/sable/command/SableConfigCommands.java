@@ -51,6 +51,16 @@ public class SableConfigCommands {
                                     return 0;
                                 }))
                 )
+                .then(Commands.literal("contact_correction_speed")
+                        .then(Commands.argument("speed", FloatArgumentType.floatArg(0.0f))
+                                .executes(ctx -> {
+                                    final SubLevelPhysicsSystem physicsSystem = SubLevelContainer.getContainer(ctx.getSource().getLevel()).physicsSystem();
+                                    final PhysicsConfigData config = physicsSystem.getConfig();
+                                    config.contactCorrectionSpeed = FloatArgumentType.getFloat(ctx, "speed");
+                                    physicsSystem.onConfigUpdated();
+                                    return 0;
+                                }))
+                )
                 .then(Commands.literal("solver_iterations")
                         .then(Commands.argument("iterations", IntegerArgumentType.integer(0, Integer.MAX_VALUE))
                                 .executes(ctx -> {
